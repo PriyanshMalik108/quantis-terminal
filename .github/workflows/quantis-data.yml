@@ -53,6 +53,7 @@ jobs:
           JOBS="ipo,options,docs,radar,corp,sectors"
           if [ "${{ github.event.schedule }}" = "*/20 4-10 * * 1-5" ]; then JOBS="options"; fi
           python pipeline/quantis_data.py --out out --jobs "$JOBS"
+          if [ -f pipeline/DIAG ]; then python pipeline/diag.py out || true; fi
 
       - name: Publish to the quantis-data branch
         run: |
