@@ -148,6 +148,9 @@ def pdate(s) -> Optional[str]:
     m = re.match(r'([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),?\s+(\d{4})', s)
     if m and m.group(1).lower() in MONTHS:
         return f'{int(m.group(3)):04d}-{MONTHS[m.group(1).lower()]:02d}-{int(m.group(2)):02d}'
+    m = re.match(r'(\d{1,2})-(\d{1,2})-(\d{4})$', s)  # NSE dd-mm-yyyy (option-chain-v3)
+    if m:
+        return f'{int(m.group(3)):04d}-{int(m.group(2)):02d}-{int(m.group(1)):02d}'
     m = re.match(r'(\d{1,2})/(\d{1,2})/(\d{4})', s)  # US mm/dd/yyyy
     if m:
         return f'{int(m.group(3)):04d}-{int(m.group(1)):02d}-{int(m.group(2)):02d}'
@@ -269,7 +272,7 @@ def nse_ipo_detail(h: Http, sym: str, series: str = 'EQ') -> dict:
                      'times': num(pick(o, r'noOfTotalMeant|noOfTime')), 'apps': num(pick(o, r'noofapplication'))})
     get = lambda rx: next((x['v'] for x in info if re.search(rx, x['k'], re.I)), None)
     tot = next((c for c in cats if c['cat'].lower() == 'total'), None)
-    lot = get(r'^bid lot|minimum order|market lot')
+    lot = get(r'^bid lot|^lot size|minimum order|market lot|minimum bid')
     m = re.search(r'([\d,]+)\s*Equity Shares', lot or '')
     return {'info': info, 'categories': cats, 'docs': docs, 'updated': (j.get('activeCat') or {}).get('updateTime'),
             'lot': m.group(1).replace(',', '') + ' shares' if m else lot, 'times': round(tot['times'], 2) if tot and tot.get('times') is not None else None,
@@ -521,7 +524,7 @@ def nse_docs(h: Http, out: str, symbols: Optional[list] = None, budget_s: int = 
 
 
 # ─────────────────────────────── NSE option chains ───────────────────────────────
-def _oc_rows(rows: list, chain: list):
+def _oc_rows(rows: list, chain: list, expiry: Optional[str] = None):
     for r in rows:
         for side in ('CE', 'PE'):
             o = r.get(side)
@@ -529,7 +532,7 @@ def _oc_rows(rows: list, chain: list):
                 continue
             iv = o.get('impliedVolatility')
             chain.append({'type': 'call' if side == 'CE' else 'put', 'strike': o.get('strikePrice') or r.get('strikePrice'),
-                          'expiry': pdate(o.get('expiryDate') or r.get('expiryDate') or r.get('expiryDates')),
+                          'expiry': expiry or pdate(o.get('expiryDate') or r.get('expiryDate') or r.get('expiryDates')),
                           'last': o.get('lastPrice'), 'bid': o.get('bidprice') or o.get('buyPrice1'), 'ask': o.get('askPrice') or o.get('sellPrice1'),
                           'iv': (iv / 100) if iv else None, 'oi': o.get('openInterest'), 'oiChg': o.get('changeinOpenInterest'), 'volume': o.get('totalTradedVolume')})
 
@@ -551,7 +554,7 @@ def nse_options(h: Http, out: str, symbols=('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'M
                 continue
             rec = (j or {}).get('records') or {}
             und = und or rec.get('underlyingValue'); asof = asof or rec.get('timestamp')
-            _oc_rows(rec.get('data') or ((j or {}).get('filtered') or {}).get('data') or [], chain)
+            _oc_rows(rec.get('data') or ((j or {}).get('filtered') or {}).get('data') or [], chain, pdate(e))
         if not chain:                       # older endpoint, in case NSE brings it back
             try:
                 j = h.nse(f'option-chain-indices?symbol={sym}'); rec = (j or {}).get('records') or {}
@@ -865,7 +868,7 @@ def run(out: str, jobs: list, h: Http) -> dict:
         def sect():
             prev = read(out, 'sectors/history.json') or {}
             at = prev.get('_generated')
-            if at and (NOW - dt.datetime.fromisoformat(str(at).replace('Z', '+00:00'))).total_seconds() < 20 * 3600 and '--force' not in sys.argv:
+            if at and not prev.get('missing') and (NOW - dt.datetime.fromisoformat(str(at).replace('Z', '+00:00'))).total_seconds() < 20 * 3600 and '--force' not in sys.argv:
                 return {'skipped': 'fresh (monthly data, refreshed once a day)'}
             d = sectors(h); write(out, 'sectors/history.json', d); return {k: len(v) for k, v in d['sets'].items()}
         step('sectors', sect)
