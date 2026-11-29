@@ -1,0 +1,65 @@
+# Quantis data pipeline — runs automatically, nothing to set up.
+# Collects IPO calendars, offer documents, NSE earnings-call transcripts, option chains, insider trades,
+# bulk / block deals, pledges and corporate actions that
+# exchanges will not hand to a web page, and publishes them as JSON on the `quantis-data` branch.
+# The app reads them from raw.githubusercontent.com. Free on GitHub (public repositories).
+# Optional: Settings → Secrets and variables → Actions → New repository secret FINNHUB_KEY
+# (worldwide IPO calendar) and variable SEC_CONTACT (your e-mail, for SEC requests).
+name: Quantis data
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */3 * * *'        # IPOs, offer documents, transcripts — every 3 hours
+    - cron: '*/20 4-10 * * 1-5'   # Indian option chains — every 20 min in NSE market hours (09:30–15:30 IST)
+
+permissions:
+  contents: write
+
+concurrency:
+  group: quantis-data
+  cancel-in-progress: false
+
+jobs:
+  data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: pip install --quiet requests pypdf
+
+      - name: Previous data (kept when a source is down)
+        run: |
+          mkdir -p out
+          if git fetch --depth=1 origin quantis-data 2>/dev/null; then
+            git archive FETCH_HEAD | tar -x -C out
+          fi
+
+      - name: Collect
+        env:
+          FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
+          SEC_CONTACT: ${{ vars.SEC_CONTACT }}
+          # optional: your Cloudflare data proxy address — a second route when NSE / BSE refuse GitHub's servers
+          DATA_PROXY: ${{ vars.DATA_PROXY }}
+        run: |
+          JOBS="ipo,options,docs,radar,corp,sectors"
+          if [ "${{ github.event.schedule }}" = "*/20 4-10 * * 1-5" ]; then JOBS="options"; fi
+          python pipeline/quantis_data.py --out out --jobs "$JOBS"
+
+      - name: Publish to the quantis-data branch
+        run: |
+          cd out
+          git init -q -b quantis-data
+          git config user.name "quantis-data-bot"
+          git config user.email "quantis-data-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "data $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" quantis-data

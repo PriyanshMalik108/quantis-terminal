@@ -1,0 +1,14 @@
+{
+  "functions": [
+    {"id": "PRICE", "name": "PRICE", "description": "Last price of a security (Quantis Terminal; may be delayed; not investment advice).",
+     "result": {"type": "number", "dimensionality": "scalar"},
+     "parameters": [{"name": "symbol", "description": "EXCHANGE:SYMBOL, e.g. NSE:RELIANCE or NASDAQ:AAPL", "type": "string", "dimensionality": "scalar"}]},
+    {"id": "CHANGE", "name": "CHANGE", "description": "Change % today.",
+     "result": {"type": "number", "dimensionality": "scalar"},
+     "parameters": [{"name": "symbol", "description": "EXCHANGE:SYMBOL", "type": "string", "dimensionality": "scalar"}]},
+    {"id": "FIELD", "name": "FIELD", "description": "Any Quantis field: price, change, name, currency, mcap, pe, pb, eps, roe, de, yield, high52, low52, rsi, perf1y, sector, volume, beta, nextresults.",
+     "result": {"type": "any", "dimensionality": "scalar"},
+     "parameters": [{"name": "symbol", "description": "EXCHANGE:SYMBOL", "type": "string", "dimensionality": "scalar"},
+                    {"name": "field", "description": "Field name, e.g. pe", "type": "string", "dimensionality": "scalar"}]}
+  ]
+}

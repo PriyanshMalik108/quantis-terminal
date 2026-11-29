@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""
+Quantis data pipeline
+─────────────────────────────────────────────────────────────────────────────
+Runs on GitHub Actions in the website's own repository (.github/workflows/quantis-data.yml):
+free, automatic, nothing to sign up for. It collects the data that exchanges and regulators will
+not hand to a web page (they block cross-site browser requests) and publishes plain JSON files to
+the repository's `quantis-data` branch, which the app reads through raw.githubusercontent.com.
+
+Jobs
+  ipo       India: NSE current / upcoming / SME / past issues + SEBI offer documents
+            US:    Nasdaq IPO calendar (this and last month) + SEC EDGAR S-1 / F-1 filings
+            World: Finnhub IPO calendar (only when the FINNHUB_KEY secret is set)
+  docs      NSE announcements for NIFTY 100 companies: earnings-call transcripts, annual reports,
+            investor presentations; the latest transcript's text is extracted for Company Intelligence
+  options   NSE option chains for NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY (delayed snapshot)
+  radar     India: NSE insider trades (SEBI PIT, last 30 days), bulk and block deals, promoter pledges
+            US:    SEC EDGAR Form 4 insider purchases and sales (latest filings)
+  corp      India: NSE corporate actions (dividends, bonus, splits, rights, buy-backs) and board meetings
+
+Usage
+  python pipeline/quantis_data.py --out out --jobs ipo,docs,options,radar,corp
+Environment
+  FINNHUB_KEY   optional  free key from finnhub.io (worldwide IPO calendar)
+  SEC_CONTACT   optional  contact e-mail for SEC requests (the SEC asks for one)
+
+Every job is independent: a source that fails leaves its previous file in place and is reported in
+meta.json, so the app always has the last good data.
+"""
+from __future__ import annotations
+import argparse, datetime as dt, html, io, json, os, re, sys, time
+from html.parser import HTMLParser
+from typing import Any, Callable, Optional
+from urllib.parse import quote, urlencode, urljoin
+
+UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
+NOW = dt.datetime.now(dt.timezone.utc)
+ISO_NOW = NOW.replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+
+
+# ─────────────────────────────── HTTP ───────────────────────────────
+class Http:
+    """requests.Session wrapper with retries; `fake` lets tests feed canned responses (url -> (content_type, body))."""
+    def __init__(self, fake: Optional[Callable[[str], Any]] = None):
+        self.fake = fake
+        self.s = None
+        if not fake:
+            import requests
+            self.s = requests.Session()
+            self.s.headers.update({'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9'})
+        self._nse_ready = 0.0
+
+    def get(self, url: str, headers: Optional[dict] = None, as_: str = 'json', tries: int = 3, timeout: int = 30):
+        if self.fake:
+            r = self.fake(url)
+            if r is None:
+                raise RuntimeError('no response for ' + url)
+            ctype, body = r
+            if as_ == 'bytes':
+                return body if isinstance(body, bytes) else body.encode()
+            text = body.decode('utf8', 'ignore') if isinstance(body, bytes) else body
+            return json.loads(text) if as_ == 'json' else text
+        last = None
+        for i in range(tries):
+            try:
+                r = self.s.get(url, headers=headers or {}, timeout=timeout)
+                if r.status_code in (401, 403) and 'nseindia' in url:
+                    self._nse_ready = 0; self.nse_warm(); time.sleep(1 + i); continue
+                if r.status_code >= 500 or r.status_code == 429:
+                    time.sleep(2 * (i + 1)); last = RuntimeError(f'HTTP {r.status_code}'); continue
+                r.raise_for_status()
+                return r.json() if as_ == 'json' else (r.content if as_ == 'bytes' else r.text)
+            except Exception as e:  # network blips, bad JSON
+                last = e; time.sleep(1.5 * (i + 1))
+        raise RuntimeError(f'{url.split("?")[0]}: {last}')
+
+    # NSE serves its JSON API only to a browser-like session that has visited the site first
+    def nse_warm(self):
+        if self.fake or time.time() - self._nse_ready < 240:
+            return
+        for u in ('https://www.nseindia.com/', 'https://www.nseindia.com/market-data/all-upcoming-issues-ipo'):
+            try:
+                self.s.get(u, headers={'Accept': 'text/html'}, timeout=30)
+            except Exception:
+                pass
+        self._nse_ready = time.time()
+
+    def nse(self, path: str, as_: str = 'json'):
+        self.nse_warm()
+        url = 'https://www.nseindia.com/api/' + path
+        try:
+            return self.get(url, headers={'Referer': 'https://www.nseindia.com/', 'Accept': 'application/json, text/plain, */*'}, as_=as_)
+        except Exception as e:
+            # NSE sometimes refuses cloud (GitHub runner) addresses: the site's Cloudflare data proxy is a second route
+            px = proxy_base()
+            if not px:
+                raise
+            print(f'[nse] direct failed ({e}); retrying through DATA_PROXY', file=sys.stderr)
+            return self.get(px + quote(url, safe=''), as_=as_, tries=2)
+
+    def bse(self, path: str, params: dict):
+        url = 'https://api.bseindia.com/BseIndiaAPI/api/' + path + '?' + urlencode(params)
+        hd = {'Referer': 'https://www.bseindia.com/', 'Origin': 'https://www.bseindia.com', 'Accept': 'application/json, text/plain, */*'}
+        try:
+            return self.get(url, headers=hd)
+        except Exception:
+            px = proxy_base()
+            if not px:
+                raise
+            return self.get(px + quote(url, safe=''), tries=2)
+
+
+def proxy_base() -> str:
+    """DATA_PROXY env (the Cloudflare worker address, as in site-config.js `dataProxy`) → '<base>/?url='"""
+    v = (os.environ.get('DATA_PROXY') or '').strip()
+    if not v.startswith('http'):
+        return ''
+    return re.sub(r'[?&]url=?.*$', '', v).rstrip('/') + '/?url='
+
+
+# ─────────────────────────────── helpers ───────────────────────────────
+def pick(o: dict, *pats: str):
+    """tolerant field picker (NSE renames fields now and then): first key matching any pattern"""
+    for p in pats:
+        rx = re.compile(p, re.I)
+        for k, v in (o or {}).items():
+            if rx.search(k) and v not in (None, ''):
+                return v
+    return None
+
+
+MONTHS = {m: i for i, m in enumerate(['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'], 1)}
+
+
+def pdate(s) -> Optional[str]:
+    """many date spellings → YYYY-MM-DD"""
+    if s in (None, ''):
+        return None
+    if isinstance(s, (int, float)):
+        return dt.datetime.fromtimestamp(s / (1000 if s > 1e11 else 1), dt.timezone.utc).strftime('%Y-%m-%d')
+    s = str(s).strip()
+    m = re.match(r'(\d{4})-(\d{2})-(\d{2})', s)
+    if m:
+        return m.group(0)
+    m = re.match(r'(\d{1,2})[-\s/]([A-Za-z]{3})[A-Za-z]*[-\s/,]*(\d{4})', s)
+    if m and m.group(2).lower() in MONTHS:
+        return f'{int(m.group(3)):04d}-{MONTHS[m.group(2).lower()]:02d}-{int(m.group(1)):02d}'
+    m = re.match(r'([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),?\s+(\d{4})', s)
+    if m and m.group(1).lower() in MONTHS:
+        return f'{int(m.group(3)):04d}-{MONTHS[m.group(1).lower()]:02d}-{int(m.group(2)):02d}'
+    m = re.match(r'(\d{1,2})/(\d{1,2})/(\d{4})', s)  # US mm/dd/yyyy
+    if m:
+        return f'{int(m.group(3)):04d}-{int(m.group(1)):02d}-{int(m.group(2)):02d}'
+    return None
+
+
+def arr(x):
+    if isinstance(x, list):
+        return x
+    if isinstance(x, dict):
+        for k in ('data', 'rows', 'records'):
+            if isinstance(x.get(k), list):
+                return x[k]
+    return []
+
+
+def status_for(open_: Optional[str], close: Optional[str], kind: str, raw_status: str = '') -> str:
+    today = NOW.strftime('%Y-%m-%d')
+    if kind == 'past':
+        return 'Listed'
+    if open_ and close and open_ <= today <= close:
+        return 'Open'
+    if open_ and open_ > today:
+        return 'Upcoming'
+    return raw_status.strip().title() or ('Open' if kind == 'cur' else 'Closed')
+
+
+def write(out: str, rel: str, obj: Any):
+    p = os.path.join(out, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    if isinstance(obj, dict):
+        obj = dict(obj, _generated=ISO_NOW)
+    with open(p, 'w', encoding='utf8') as f:
+        json.dump(obj, f, ensure_ascii=False, separators=(',', ':'), default=str)
+
+
+def read(out: str, rel: str):
+    try:
+        with open(os.path.join(out, rel), encoding='utf8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+# ─────────────────────────────── India ───────────────────────────────
+def nse_ipos(h: Http) -> dict:
+    res = {}
+    for k, path in (('cur', 'ipo-current-issue'), ('up', 'all-upcoming-issues?category=ipo'), ('sme', 'all-upcoming-issues?category=sme'), ('past', 'public-past-issues')):
+        try:
+            res[k] = arr(h.nse(path))
+        except Exception as e:
+            res[k] = e
+    if all(isinstance(v, Exception) for v in res.values()):
+        raise RuntimeError('NSE did not respond: ' + str(res['cur']))
+
+    def row(o: dict, kind: str) -> dict:
+        op = pdate(pick(o, r'issueStartDate|ipoStartDate|startDate|openDate'))
+        cl = pdate(pick(o, r'issueEndDate|ipoEndDate|endDate|closeDate'))
+        seg = str(pick(o, r'series|segment|securityType|category') or '')
+        return {'name': pick(o, r'companyName|^company$|^name$') or pick(o, r'symbol'), 'sym': pick(o, r'^symbol$'),
+                'status': status_for(op, cl, kind, str(pick(o, r'^status$') or '')), 'open': op, 'close': cl,
+                'list': pdate(pick(o, r'listingDate')), 'price': pick(o, r'issuePrice|priceRange|priceBand|^price$'),
+                'size': pick(o, r'issueSize|^size$|totalIssue'), 'lot': pick(o, r'lotSize|minBid|bidLot|marketLot'),
+                'sub': pick(o, r'noOfTime|subscri|times'), 'ex': 'NSE SME' if kind == 'sme' or re.search(r'sme|emerge', seg, re.I) else 'NSE',
+                'type': pick(o, r'securityType|series|issueType'), 'src': 'NSE',
+                'raw': {k: v for k, v in o.items() if isinstance(v, (str, int, float)) and v != ''}}
+
+    live, seen = [], set()
+    for k in ('cur', 'up', 'sme'):
+        if isinstance(res[k], list):
+            for o in res[k]:
+                r = row(o, k)
+                key = f"{r['sym'] or r['name']}|{r['open']}"
+                if r['name'] and key not in seen:
+                    seen.add(key); live.append(r)
+    past = []
+    if isinstance(res['past'], list):
+        past = sorted([row(o, 'past') for o in res['past']], key=lambda r: r['list'] or '', reverse=True)
+        past = [r for r in past if r['list']][:80]
+    return {'live': live, 'past': past}
+
+
+class _Rows(HTMLParser):
+    """collects table rows as (cells text, first link href, link title)"""
+    def __init__(self):
+        super().__init__(); self.rows = []; self._row = None; self._cell = None; self._a = None
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == 'tr': self._row = {'cells': [], 'href': None, 'title': None}
+        elif tag in ('td', 'th') and self._row is not None: self._cell = []
+        elif tag == 'a' and self._row is not None and self._row['href'] is None and a.get('href'):
+            self._row['href'] = a.get('href'); self._row['title'] = a.get('title')
+    def handle_endtag(self, tag):
+        if tag in ('td', 'th') and self._row is not None and self._cell is not None:
+            self._row['cells'].append(re.sub(r'\s+', ' ', ''.join(self._cell)).strip()); self._cell = None
+        elif tag == 'tr' and self._row is not None:
+            self.rows.append(self._row); self._row = None
+    def handle_data(self, d):
+        if self._cell is not None: self._cell.append(d)
+
+
+def doc_kind(title: str) -> str:
+    t = title.lower()
+    if re.search(r'addendum|corrigendum', t): return 'Addendum'
+    if re.search(r'draft|\bdrhp\b', t): return 'DRHP'
+    if re.search(r'red herring|\brhp\b', t): return 'RHP'
+    if 'prospectus' in t: return 'Prospectus'
+    return 'Draft offer document'
+
+
+def sebi_docs(h: Http) -> list:
+    url = 'https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=3&ssid=15&smid=10'
+    p = _Rows(); p.feed(h.get(url, as_='text')); out = []
+    for r in p.rows:
+        if len(r['cells']) < 2 or not r['href']:
+            continue
+        d = pdate(r['cells'][0]); title = (r['title'] or r['cells'][1]).strip()
+        if not d or not title:
+            continue
+        href = r['href'] if r['href'].startswith('http') else urljoin('https://www.sebi.gov.in/', r['href'])
+        out.append({'name': re.sub(r'\s*[-–]\s*(Draft|Red Herring|Addendum|Prospectus).*$', '', title, flags=re.I), 'title': title,
+                    'kind': doc_kind(title), 'date': d, 'url': href, 'src': 'SEBI'})
+    return out
+
+
+# ─────────────────────────────── United States ───────────────────────────────
+def nasdaq_ipos(h: Http) -> list:
+    this_m = NOW.strftime('%Y-%m'); prev = (NOW.replace(day=1) - dt.timedelta(days=2)).strftime('%Y-%m')
+    hdr = {'Accept': 'application/json, text/plain, */*', 'Origin': 'https://www.nasdaq.com', 'Referer': 'https://www.nasdaq.com/'}
+    rows, seen = [], set()
+    for m in (this_m, prev):
+        try:
+            j = h.get('https://api.nasdaq.com/api/ipo/calendar?date=' + m, headers=hdr)
+        except Exception:
+            if m == this_m: raise
+            continue
+        d = (j or {}).get('data') or {}
+        for bucket, label in (('priced', 'Priced'), ('upcoming', 'Upcoming'), ('filed', 'Filed'), ('withdrawn', 'Withdrawn')):
+            b = d.get(bucket) or {}
+            lst = (b.get('upcomingTable') or {}).get('rows') if bucket == 'upcoming' else b.get('rows')
+            for o in lst or []:
+                key = f"{o.get('companyName')}|{label}"
+                if not o.get('companyName') or key in seen:
+                    continue
+                seen.add(key)
+                rows.append({'name': o.get('companyName'), 'sym': o.get('proposedTickerSymbol'), 'status': label, 'ex': o.get('proposedExchange'),
+                             'price': o.get('proposedSharePrice'), 'shares': o.get('sharesOffered'), 'size': o.get('dollarValueOfSharesOffered'),
+                             'open': pdate(o.get('expectedPriceDate') or o.get('pricedDate') or o.get('filedDate')),
+                             'list': pdate(o.get('pricedDate')) if bucket == 'priced' else None, 'src': 'Nasdaq',
+                             'raw': {k: v for k, v in o.items() if isinstance(v, (str, int, float)) and v != ''}})
+    return rows
+
+
+def edgar_filings(h: Http) -> list:
+    start = (NOW - dt.timedelta(days=75)).strftime('%Y-%m-%d'); end = NOW.strftime('%Y-%m-%d')
+    contact = os.environ.get('SEC_CONTACT') or 'quantis-data-pipeline@users.noreply.github.com'
+    j = h.get(f'https://efts.sec.gov/LATEST/search-index?forms=S-1,F-1&dateRange=custom&startdt={start}&enddt={end}',
+              headers={'User-Agent': f'QuantisDataPipeline/1.0 ({contact})', 'Accept': 'application/json'})
+    out, seen = [], set()
+    for hit in ((j or {}).get('hits') or {}).get('hits') or []:
+        s = hit.get('_source') or {}
+        adsh, _, file = str(hit.get('_id', '')).partition(':')
+        cik = str((s.get('ciks') or [''])[0]).lstrip('0')
+        name = re.sub(r'\s*\(CIK.*$', '', str((s.get('display_names') or [''])[0]))
+        name = re.sub(r'\s*\([A-Z.,\s]+\)\s*$', '', name).strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append({'name': name, 'title': (s.get('display_names') or [''])[0], 'kind': s.get('form') or (s.get('root_forms') or [''])[0],
+                    'date': pdate(s.get('file_date')), 'src': 'SEC EDGAR',
+                    'url': f'https://www.sec.gov/Archives/edgar/data/{cik}/{adsh.replace("-", "")}/{file}' if cik and adsh else ''})
+    return out
+
+
+# ─────────────────────────────── World ───────────────────────────────
+def finnhub_ipos(h: Http) -> list:
+    key = os.environ.get('FINNHUB_KEY', '').strip()
+    if not key:
+        return []
+    frm = (NOW - dt.timedelta(days=45)).strftime('%Y-%m-%d'); to = (NOW + dt.timedelta(days=90)).strftime('%Y-%m-%d')
+    j = h.get(f'https://finnhub.io/api/v1/calendar/ipo?from={frm}&to={to}&token={quote(key)}')
+    st = {'expected': 'Upcoming', 'priced': 'Priced', 'withdrawn': 'Withdrawn', 'filed': 'Filed'}
+    return [{'name': o.get('name'), 'sym': o.get('symbol'), 'status': st.get(o.get('status'), str(o.get('status') or '').title()), 'ex': o.get('exchange'),
+             'price': o.get('price'), 'shares': o.get('numberOfShares'), 'size': o.get('totalSharesValue'), 'open': pdate(o.get('date')), 'src': 'Finnhub'}
+            for o in (j or {}).get('ipoCalendar') or [] if o.get('name')]
+
+
+# ─────────────────────────────── NSE documents (Company Intelligence) ───────────────────────────────
+DOC_KINDS = [('concall', r'transcript|earnings call|conference call|con\.? ?call|analyst.*meet'), ('annual', r'annual report'),
+             ('presentation', r'investor presentation|earnings presentation'), ('results', r'financial results|outcome of board meeting')]
+
+
+def nifty100(h: Http) -> list:
+    try:
+        j = h.nse('equity-stockIndices?index=' + quote('NIFTY 100'))
+        syms = [d.get('symbol') for d in arr(j) if d.get('symbol') and d.get('symbol') != 'NIFTY 100']
+        if syms:
+            return syms
+    except Exception:
+        pass
+    return ['RELIANCE', 'TCS', 'HDFCBANK', 'ICICIBANK', 'INFY', 'BHARTIARTL', 'ITC', 'SBIN', 'LT', 'HINDUNILVR', 'BAJFINANCE', 'KOTAKBANK',
+            'AXISBANK', 'MARUTI', 'SUNPHARMA', 'HCLTECH', 'M&M', 'TITAN', 'ULTRACEMCO', 'NTPC', 'ASIANPAINT', 'ONGC', 'TATAMOTORS', 'WIPRO',
+            'POWERGRID', 'NESTLEIND', 'ADANIENT', 'JSWSTEEL', 'TATASTEEL', 'COALINDIA', 'BAJAJFINSV', 'TECHM', 'GRASIM', 'HINDALCO', 'CIPLA',
+            'DRREDDY', 'BRITANNIA', 'EICHERMOT', 'HEROMOTOCO', 'APOLLOHOSP', 'DIVISLAB', 'TATACONSUM', 'BPCL', 'INDUSINDBK', 'SBILIFE', 'HDFCLIFE']
+
+
+def pdf_text(data: bytes, max_pages: int = 80) -> str:
+    from pypdf import PdfReader
+    r = PdfReader(io.BytesIO(data)); parts = []
+    for i, pg in enumerate(r.pages):
+        if i >= max_pages: break
+        try: parts.append(pg.extract_text() or '')
+        except Exception: pass
+    return re.sub(r'[ \t]+', ' ', '\n'.join(parts)).strip()
+
+
+def nse_docs(h: Http, out: str, symbols: Optional[list] = None, budget_s: int = 600) -> dict:
+    t0 = time.time(); syms = symbols or nifty100(h); index = {}; done = 0
+    frm = (NOW - dt.timedelta(days=400)).strftime('%d-%m-%Y'); to = NOW.strftime('%d-%m-%Y')
+    for sym in syms:
+        if time.time() - t0 > budget_s: break
+        try:
+            j = h.nse(f'corporate-announcements?index=equities&symbol={quote(sym)}&from_date={frm}&to_date={to}')
+        except Exception:
+            continue
+        docs = []
+        for o in arr(j):
+            text = f"{o.get('desc', '')} {o.get('attchmntText', '')}"
+            kind = next((k for k, rx in DOC_KINDS if re.search(rx, text, re.I)), None)
+            url = o.get('attchmntFile')
+            if kind and url:
+                docs.append({'kind': kind, 'title': (o.get('attchmntText') or o.get('desc') or '').strip()[:240], 'date': pdate(o.get('an_dt') or o.get('sort_date')), 'url': url})
+        docs.sort(key=lambda d: d['date'] or '', reverse=True)
+        rel = f'docs/nse/{sym}.json'; prev = read(out, rel) or {}
+        rec = {'symbol': sym, 'docs': docs[:40]}
+        cc = next((d for d in docs if d['kind'] == 'concall'), None)
+        if cc:
+            if prev.get('concall', {}).get('url') == cc['url'] and prev['concall'].get('text'):
+                rec['concall'] = prev['concall']   # unchanged since the last run
+            else:
+                try:
+                    data = h.get(cc['url'], headers={'Referer': 'https://www.nseindia.com/'}, as_='bytes', timeout=60)
+                    if data[:4] == b'%PDF':
+                        rec['concall'] = {'url': cc['url'], 'title': cc['title'], 'date': cc['date'], 'text': pdf_text(data)[:400000]}
+                except Exception:
+                    pass
+        write(out, rel, rec); index[sym] = {'n': len(rec['docs']), 'concall': bool(rec.get('concall')), 'latest': docs[0]['date'] if docs else None}
+        done += 1
+    write(out, 'docs/nse/index.json', {'symbols': index})
+    return {'companies': done}
+
+
+# ─────────────────────────────── NSE option chains ───────────────────────────────
+def nse_options(h: Http, out: str, symbols=('NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY')) -> dict:
+    ok = 0
+    for sym in symbols:
+        j = None
+        for path in (f'option-chain-indices?symbol={sym}', f'option-chain-v3?type=Indices&symbol={sym}'):
+            try:
+                j = h.nse(path)
+                if (j or {}).get('records', {}).get('data') or (j or {}).get('filtered', {}).get('data'): break
+            except Exception:
+                j = None
+        if not j: continue
+        rec = j.get('records') or {}; rows = rec.get('data') or (j.get('filtered') or {}).get('data') or []
+        und = rec.get('underlyingValue') or next((r.get('CE', r.get('PE', {})).get('underlyingValue') for r in rows if r.get('CE') or r.get('PE')), None)
+        chain = []
+        for r in rows:
+            for side in ('CE', 'PE'):
+                o = r.get(side)
+                if not o: continue
+                chain.append({'type': 'call' if side == 'CE' else 'put', 'strike': o.get('strikePrice') or r.get('strikePrice'), 'expiry': pdate(o.get('expiryDate') or r.get('expiryDate')),
+                              'last': o.get('lastPrice'), 'bid': o.get('bidprice') or o.get('buyPrice1'), 'ask': o.get('askPrice') or o.get('sellPrice1'),
+                              'iv': (o.get('impliedVolatility') or 0) / 100 or None, 'oi': o.get('openInterest'), 'oiChg': o.get('changeinOpenInterest'), 'volume': o.get('totalTradedVolume')})
+        write(out, f'options/nse/{sym}.json', {'symbol': sym, 'underlying': und, 'asOf': rec.get('timestamp'), 'expiries': sorted({c['expiry'] for c in chain if c['expiry']}), 'chain': chain})
+        ok += 1
+    if not ok: raise RuntimeError('NSE option chains unavailable')
+    return {'chains': ok}
+
+
+# ─────────────────────────────── Insider radar (v5.7) ───────────────────────────────
+def num(x):
+    try:
+        return float(str(x).replace(',', '').strip())
+    except Exception:
+        return None
+
+
+def dmy(d: dt.datetime) -> str:
+    return d.strftime('%d-%m-%Y')
+
+
+def nse_insider(h: Http, days: int = 30) -> list:
+    j = h.nse(f'corporates-pit?index=equities&from_date={dmy(NOW - dt.timedelta(days=days))}&to_date={dmy(NOW)}')
+    out = []
+    for o in arr(j):
+        sym = pick(o, r'^symbol$')
+        typ = pick(o, r'tdpTransactionType|transactionType|acqMode') or ''
+        if not sym or not typ:
+            continue
+        qty = num(pick(o, r'^secAcq$|securitiesAcquired|noOfSec'))
+        val = num(pick(o, r'^secVal$|securitiesValue|value'))
+        out.append({'sym': sym, 'name': pick(o, r'^company$|companyName'), 'person': pick(o, r'acqName|personName|^name$'),
+                    'category': pick(o, r'personCategory|category'), 'type': str(typ).strip(), 'qty': qty, 'value': val,
+                    'price': round(val / qty, 4) if val and qty else None, 'mode': pick(o, r'acqMode'),
+                    'date': pdate(pick(o, r'acqfromDt|acqFromDate|intimDt|^date$'))})
+    if not out:
+        raise RuntimeError('NSE returned no insider trades')
+    return out
+
+
+def nse_deals(h: Http) -> dict:
+    j = h.nse('snapshot-capital-market-largedeal')
+    def rows(key):
+        res = []
+        for o in (j or {}).get(key) or []:
+            sym = pick(o, r'^symbol$')
+            if not sym:
+                continue
+            res.append({'sym': sym, 'name': pick(o, r'^name$|companyName'), 'client': pick(o, r'clientName|client'),
+                        'side': 'Buy' if re.match(r'b', str(pick(o, r'buySell|buy_sell|side') or ''), re.I) else 'Sell',
+                        'qty': num(pick(o, r'^qty$|quantity')), 'price': num(pick(o, r'watp|price|tradePrice')), 'date': pdate(pick(o, r'^date$|tradeDate'))})
+        return res
+    bulk, block = rows('BULK_DEALS_DATA'), rows('BLOCK_DEALS_DATA')
+    if not bulk and not block:
+        raise RuntimeError('NSE returned no bulk or block deals')
+    return {'bulk': bulk, 'block': block}
+
+
+def nse_pledge(h: Http, prev: Optional[dict]) -> list:
+    j = h.nse('corporate-pledgedata?index=equities')
+    old = {r.get('sym'): r for r in (prev or {}).get('rows') or []}
+    out = []
+    for o in arr(j):
+        sym = pick(o, r'^symbol$')
+        pct = num(pick(o, r'percSharesPledged|per.*pledg|pledg.*per|pledgedPercent'))
+        if not sym or pct is None:
+            continue
+        o2 = old.get(sym) or {}
+        date = pdate(pick(o, r'broadcastDt|disclosureDate|^date$|asOnDate'))
+        prev_pct = o2.get('pledgedPct') if o2.get('date') != date else o2.get('prevPledgedPct')
+        out.append({'sym': sym, 'name': pick(o, r'comName|companyName|^name$'), 'promoterPct': num(pick(o, r'totPromoterHolding|per.*promoter.*hold|promoterHolding|percPromoterHolding')),
+                    'pledgedPct': pct, 'prevPledgedPct': prev_pct, 'date': date})
+    if not out:
+        raise RuntimeError('NSE returned no pledge data')
+    return out
+
+
+def _xml_text(node, path: str):
+    el = node.find(path)
+    return el.text.strip() if el is not None and el.text else None
+
+
+def form4_parse(xml: str) -> list:
+    """SEC Form 4 XML → open-market purchases (P) and sales (S)."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(re.sub(r'\sxmlns="[^"]+"', '', xml, count=1))
+    sym = (_xml_text(root, 'issuer/issuerTradingSymbol') or '').upper()
+    name = _xml_text(root, 'issuer/issuerName')
+    owner = _xml_text(root, 'reportingOwner/reportingOwnerId/rptOwnerName')
+    rel = root.find('reportingOwner/reportingOwnerRelationship')
+    roles = []
+    if rel is not None:
+        if (_xml_text(rel, 'isDirector') or '').lower() in ('1', 'true'): roles.append('Director')
+        if (_xml_text(rel, 'isOfficer') or '').lower() in ('1', 'true'): roles.append(_xml_text(rel, 'officerTitle') or 'Officer')
+        if (_xml_text(rel, 'isTenPercentOwner') or '').lower() in ('1', 'true'): roles.append('10% owner')
+    out = []
+    for t in root.findall('nonDerivativeTable/nonDerivativeTransaction'):
+        code = _xml_text(t, 'transactionCoding/transactionCode')
+        if code not in ('P', 'S'):
+            continue
+        qty = num(_xml_text(t, 'transactionAmounts/transactionShares/value'))
+        px = num(_xml_text(t, 'transactionAmounts/transactionPricePerShare/value'))
+        out.append({'sym': sym, 'name': name, 'person': owner, 'title': ', '.join(roles) or 'Insider', 'type': 'Buy' if code == 'P' else 'Sell',
+                    'qty': qty, 'price': px, 'value': round(qty * px, 2) if qty and px else None, 'date': pdate(_xml_text(t, 'transactionDate/value'))})
+    return out
+
+
+def sec_form4(h: Http, limit: int = 60) -> list:
+    contact = os.environ.get('SEC_CONTACT') or 'quantis-data-pipeline@users.noreply.github.com'
+    hdr = {'User-Agent': f'QuantisDataPipeline/1.0 ({contact})'}
+    feed = h.get('https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=include&start=0&count=100&output=atom', headers=hdr, as_='text')
+    links = []
+    for m in re.finditer(r'<link[^>]+href="(https://www\.sec\.gov/Archives/edgar/data/(\d+)/(\d{18})/[^"]+-index\.htm)"', feed):
+        key = (m.group(2), m.group(3))
+        if key not in [l[:2] for l in links]:
+            links.append((m.group(2), m.group(3), m.group(1)))
+    out = []
+    for cik, acc, _ in links[:limit]:
+        try:
+            idx = h.get(f'https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/index.json', headers=hdr)
+            files = [i.get('name', '') for i in (idx.get('directory') or {}).get('item') or []]
+            xmlf = next((f for f in files if f.lower().endswith('.xml') and not f.lower().startswith('xsl')), None)
+            if not xmlf:
+                continue
+            out.extend(form4_parse(h.get(f'https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{xmlf}', headers=hdr, as_='text')))
+        except Exception:
+            continue
+        if not h.fake:
+            time.sleep(0.15)   # SEC fair-access: well under 10 requests a second
+    seen, uniq = set(), []
+    for t in out:
+        k = (t['sym'], t['person'], t['date'], t['qty'], t['type'])
+        if k not in seen:
+            seen.add(k); uniq.append(t)
+    if not uniq and links:
+        raise RuntimeError('no Form 4 purchases or sales parsed')
+    return uniq
+
+
+# ─────────────────────────────── Corporate actions (v5.7) ───────────────────────────────
+def nse_corp(h: Http, days: int = 120) -> dict:
+    a = h.nse(f'corporates-corporateActions?index=equities&from_date={dmy(NOW - dt.timedelta(days=7))}&to_date={dmy(NOW + dt.timedelta(days=days))}')
+    actions = [{'sym': pick(o, r'^symbol$'), 'name': pick(o, r'^comp$|company'), 'purpose': pick(o, r'^subject$|purpose'),
+                'exDate': pdate(pick(o, r'exDate|ex_date')), 'recDate': pdate(pick(o, r'recDate|record'))} for o in arr(a)]
+    actions = [x for x in actions if x['sym'] and x['purpose']]
+    meetings = []
+    try:
+        b = h.nse(f'corporate-board-meetings?index=equities&from_date={dmy(NOW)}&to_date={dmy(NOW + dt.timedelta(days=60))}')
+        meetings = [{'sym': pick(o, r'bm_symbol|^symbol$'), 'name': pick(o, r'sm_name|company'), 'purpose': pick(o, r'bm_purpose|purpose'),
+                     'date': pdate(pick(o, r'bm_date|meetingDate|^date$'))} for o in arr(b)]
+        meetings = [x for x in meetings if x['sym'] and x['date']]
+    except Exception:
+        pass
+    if not actions and not meetings:
+        raise RuntimeError('NSE returned no corporate actions')
+    return {'actions': actions, 'meetings': meetings}
+
+
+def ymd8(v) -> Optional[str]:
+    """'20231025' → '2023-10-25'"""
+    m = re.match(r'^(\d{4})(\d{2})(\d{2})$', str(v or '').strip())
+    return f'{m.group(1)}-{m.group(2)}-{m.group(3)}' if m else None
+
+
+def bse_corp(h: Http, days: int = 120) -> dict:
+    """BSE corporate actions and results calendar — the second source when NSE refuses the request."""
+    f, t = (NOW - dt.timedelta(days=7)).strftime('%Y%m%d'), (NOW + dt.timedelta(days=days)).strftime('%Y%m%d')
+    a = h.bse('DefaultData/w', {'Fdate': f, 'TDate': t, 'ddlcategorys': 'E', 'ddlindustrys': '', 'segment': '0', 'strSearch': 'D', 'Purposecode': '', 'scripcode': ''})
+    actions = [{'sym': pick(o, r'^short_name$'), 'name': pick(o, r'long_name'), 'purpose': pick(o, r'^Purpose$'),
+                'exDate': ymd8(pick(o, r'^exdate$')) or pdate(pick(o, r'^Ex_date$')),
+                'recDate': pdate(pick(o, r'^RD_Date$')), 'bseCode': pick(o, r'scrip_code')} for o in arr(a)]
+    actions = [x for x in actions if x['sym'] and x['purpose']]
+    meetings = []
+    try:
+        b = h.bse('Corpforthresults/w', {'fromdate': NOW.strftime('%Y%m%d'), 'todate': (NOW + dt.timedelta(days=60)).strftime('%Y%m%d'), 'scripcode': ''})
+        meetings = [{'sym': pick(o, r'^short_name$'), 'name': pick(o, r'Long_Name'), 'purpose': 'Financial Results', 'date': pdate(pick(o, r'meeting_date'))} for o in arr(b)]
+        meetings = [x for x in meetings if x['sym'] and x['date']]
+    except Exception:
+        pass
+    if not actions and not meetings:
+        raise RuntimeError('BSE returned no corporate actions')
+    return {'actions': actions, 'meetings': meetings, 'source': 'BSE'}
+
+
+# Sector / country history for the Sector time machine. Names match js/features/v57-insights.js QXSECT.SETS.
+SECTOR_SETS = {
+    'india': {'IT': '^CNXIT', 'Banks': '^NSEBANK', 'Pharma': '^CNXPHARMA', 'Auto': '^CNXAUTO', 'FMCG': '^CNXFMCG', 'Metal': '^CNXMETAL',
+              'Realty': '^CNXREALTY', 'Energy': '^CNXENERGY', 'PSU banks': '^CNXPSUBANK', 'Media': '^CNXMEDIA',
+              'Financial services': 'NIFTY_FIN_SERVICE.NS', 'Infrastructure': '^CNXINFRA'},
+    'us': {'Technology': 'XLK', 'Financials': 'XLF', 'Energy': 'XLE', 'Health care': 'XLV', 'Industrials': 'XLI', 'Consumer discretionary': 'XLY',
+           'Consumer staples': 'XLP', 'Utilities': 'XLU', 'Materials': 'XLB', 'Real estate': 'XLRE', 'Communication': 'XLC'},
+    'world': {'United States': 'SPY', 'India': 'INDA', 'Japan': 'EWJ', 'Germany': 'EWG', 'United Kingdom': 'EWU', 'China': 'FXI', 'Brazil': 'EWZ',
+              'South Korea': 'EWY', 'Taiwan': 'EWT', 'Australia': 'EWA', 'Canada': 'EWC', 'France': 'EWQ', 'Switzerland': 'EWL', 'Hong Kong': 'EWH',
+              'Singapore': 'EWS', 'Mexico': 'EWW'},
+}
+
+
+def yahoo_monthly(h: Http, sym: str) -> dict:
+    """Yahoo Finance chart API, monthly adjusted closes since 2006 → {'YYYY-MM': close}"""
+    p1 = int(dt.datetime(2006, 1, 1, tzinfo=dt.timezone.utc).timestamp())
+    last = None
+    for host in ('query1', 'query2'):
+        try:
+            j = h.get(f'https://{host}.finance.yahoo.com/v8/finance/chart/{quote(sym, safe="")}?period1={p1}&period2={int(NOW.timestamp())}&interval=1mo&events=div%2Csplit',
+                      headers={'Accept': 'application/json'}, tries=2)
+            r = ((j or {}).get('chart') or {}).get('result') or []
+            if not r:
+                raise RuntimeError('no chart data')
+            r = r[0]; ts = r.get('timestamp') or []
+            ind = r.get('indicators') or {}
+            adj = ((ind.get('adjclose') or [{}])[0] or {}).get('adjclose') or ((ind.get('quote') or [{}])[0] or {}).get('close') or []
+            out = {}
+            for t, c in zip(ts, adj):
+                if c is not None and c > 0:
+                    out[dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime('%Y-%m')] = round(float(c), 4)
+            if len(out) < 12:
+                raise RuntimeError('too little history')
+            return out
+        except Exception as e:
+            last = e
+    raise RuntimeError(f'{sym}: {last}')
+
+
+def sectors(h: Http) -> dict:
+    sets, miss = {}, []
+    for k, m in SECTOR_SETS.items():
+        sets[k] = {}
+        for name, sym in m.items():
+            try:
+                sets[k][name] = yahoo_monthly(h, sym)
+            except Exception as e:
+                miss.append(f'{k}/{name}: {e}')
+    if not any(sets.values()):
+        raise RuntimeError('no sector history: ' + '; '.join(miss[:3]))
+    return {'sets': sets, 'missing': miss, 'source': 'Yahoo Finance (monthly adjusted close)'}
+
+
+# ─────────────────────────────── main ───────────────────────────────
+def run(out: str, jobs: list, h: Http) -> dict:
+    os.makedirs(out, exist_ok=True)
+    meta = read(out, 'meta.json') or {}
+    status = meta.get('jobs', {})
+
+    def step(name, fn):
+        t = time.time()
+        try:
+            info = fn(); status[name] = {'ok': True, 'at': ISO_NOW, 'seconds': round(time.time() - t, 1), **(info or {})}
+        except Exception as e:
+            prev = status.get(name, {})
+            status[name] = {'ok': False, 'at': ISO_NOW, 'error': str(e)[:300], 'lastOk': prev.get('at') if prev.get('ok') else prev.get('lastOk')}
+            print(f'[{name}] failed: {e}', file=sys.stderr)
+
+    if 'ipo' in jobs:
+        def india():
+            prev = read(out, 'ipo/india.json') or {}
+            res = {'live': prev.get('live', []), 'past': prev.get('past', []), 'filings': prev.get('filings', [])}; errs = []
+            try: res.update(nse_ipos(h))
+            except Exception as e: errs.append(str(e))
+            try: res['filings'] = sebi_docs(h)
+            except Exception as e: errs.append('SEBI: ' + str(e))
+            if len(errs) == 2: raise RuntimeError('; '.join(errs))
+            write(out, 'ipo/india.json', dict(res, errors=errs)); return {'live': len(res['live']), 'filings': len(res['filings'])}
+        def us():
+            prev = read(out, 'ipo/us.json') or {}
+            res = {'live': prev.get('live', []), 'past': prev.get('past', []), 'filings': prev.get('filings', [])}; errs = []
+            try:
+                rows = nasdaq_ipos(h)
+                res['live'] = [r for r in rows if r['status'] != 'Priced' or (r['list'] and r['list'] >= (NOW - dt.timedelta(days=40)).strftime('%Y-%m-%d'))]
+                res['past'] = [r for r in rows if r['status'] == 'Priced']
+            except Exception as e: errs.append('Nasdaq: ' + str(e))
+            try: res['filings'] = edgar_filings(h)
+            except Exception as e: errs.append('SEC: ' + str(e))
+            if len(errs) == 2: raise RuntimeError('; '.join(errs))
+            write(out, 'ipo/us.json', dict(res, errors=errs)); return {'live': len(res['live']), 'filings': len(res['filings'])}
+        def world():
+            rows = finnhub_ipos(h)
+            if rows or not read(out, 'ipo/global.json'): write(out, 'ipo/global.json', {'live': rows, 'past': [], 'filings': []})
+            return {'live': len(rows)}
+        step('ipo_india', india); step('ipo_us', us); step('ipo_global', world)
+    if 'options' in jobs:
+        step('options_nse', lambda: nse_options(h, out))
+    if 'docs' in jobs:
+        step('docs_nse', lambda: nse_docs(h, out))
+    if 'radar' in jobs:
+        def insider_in():
+            rows = nse_insider(h); write(out, 'insider/nse.json', {'trades': rows}); return {'trades': len(rows)}
+        def deals_in():
+            d = nse_deals(h); write(out, 'deals/nse.json', d); return {'bulk': len(d['bulk']), 'block': len(d['block'])}
+        def pledge_in():
+            rows = nse_pledge(h, read(out, 'pledge/nse.json')); write(out, 'pledge/nse.json', {'rows': rows}); return {'rows': len(rows)}
+        def form4():
+            rows = sec_form4(h); write(out, 'insider/us.json', {'trades': rows}); return {'trades': len(rows)}
+        step('insider_nse', insider_in); step('deals_nse', deals_in); step('pledge_nse', pledge_in); step('insider_us', form4)
+    if 'corp' in jobs:
+        def corp():
+            try:
+                d = nse_corp(h); d['source'] = 'NSE'
+            except Exception as e:
+                print(f'[corp] NSE failed ({e}); trying BSE', file=sys.stderr)
+                d = bse_corp(h)
+            write(out, 'corp/nse.json', d); return {'actions': len(d['actions']), 'meetings': len(d['meetings']), 'source': d['source']}
+        step('corp_nse', corp)
+    if 'sectors' in jobs:
+        def sect():
+            prev = read(out, 'sectors/history.json') or {}
+            at = prev.get('_generated')
+            if at and (NOW - dt.datetime.fromisoformat(str(at).replace('Z', '+00:00'))).total_seconds() < 20 * 3600 and '--force' not in sys.argv:
+                return {'skipped': 'fresh (monthly data, refreshed once a day)'}
+            d = sectors(h); write(out, 'sectors/history.json', d); return {k: len(v) for k, v in d['sets'].items()}
+        step('sectors', sect)
+    write(out, 'meta.json', {'jobs': status, 'version': 1})
+    return status
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[1])
+    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors')
+    a = ap.parse_args(argv)
+    st = run(a.out, [j.strip() for j in a.jobs.split(',') if j.strip()], Http())
+    print(json.dumps(st, indent=1))
+    return 0   # a failed source never fails the workflow: the previous files stay published
+
+
+if __name__ == '__main__':
+    sys.exit(main())

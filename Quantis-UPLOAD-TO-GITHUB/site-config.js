@@ -23,6 +23,15 @@ window.QX_SITE_CONFIG = {
   // Deploy server/data-proxy once (free Cloudflare Worker — see docs/DATA-PROXY.md) and paste its address here,
   // e.g. "https://quantis-data.yourname.workers.dev". Visitors never need to set anything up.
   dataProxy: "",
+  // Automatic data feed published by the GitHub Action in this repository (.github/workflows/quantis-data.yml).
+  // Worked out automatically on GitHub Pages (owner.github.io/repo). Set it only for a custom domain:
+  // dataRepo: "your-github-name/your-repo",
+  dataRepo: "",
+  // Quantis Pro (optional): lock the "PRO" data packs behind a licence key you sell yourself.
+  // enabled: true turns the lock on; checkoutUrl: your payment page; keyHashes: SHA-256 of each licence key
+  // (in a terminal:  echo -n "THE-KEY" | sha256sum). The check runs in the visitor's browser, so treat it as a
+  // courtesy lock, not real protection — anyone determined can bypass it.
+  pro: {enabled: false, checkoutUrl: "", keyHashes: []},
   // Example (replace null above with your own values):
   // firebase: { apiKey: "AIza…", authDomain: "your-project.firebaseapp.com", projectId: "your-project",
   //             storageBucket: "your-project.appspot.com", messagingSenderId: "1234567890", appId: "1:1234567890:web:abc123" },
