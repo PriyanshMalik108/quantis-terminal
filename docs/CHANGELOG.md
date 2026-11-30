@@ -2,7 +2,9 @@
 ## 5.8.2 — 2026-12-01
 * Google sign-in is switched on (Firebase project "quantis-terminal", Mumbai database, security rules published): one tap signs in and keeps watchlists, portfolio, alerts, screens and settings on every device.
 * F&O build-up (StockEdge / Sensibull style), Markets → F&O build-up: long build-up, short build-up, short covering and long unwinding for every F&O stock and index, with put-call ratio, max pain and call / put walls, from NSE's daily derivatives bhavcopy. The company page shows the same line for F&O stocks.
-* US insider trades (SEC Form 4) enabled: the SEC contact e-mail is set for the data pipeline.
+* US insider trades (SEC Form 4) enabled: the SEC contact e-mail is set for the data pipeline, and trades now build up a 45-day history.
+* Data proxy (Cloudflare Worker, free plan) is live for every visitor: Nasdaq, SEC and SEBI requests from the browser now work without any setup.
+* F&O futures adjusted for a bonus or split that day are marked "Adjusted" instead of showing a false build-up signal.
 
 ## 5.8.1 — 2026-12-01
 * Google sign-in button in the top bar with Google's mark; once signed in it shows your photo and an account menu (sync settings, sign out). Until the site owner switches sign-in on, visitors get a clear explanation instead of developer settings.
