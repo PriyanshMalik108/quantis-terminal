@@ -479,6 +479,160 @@ def pdf_text(data: bytes, max_pages: int = 80) -> str:
     return re.sub(r'[ \t]+', ' ', '\n'.join(parts)).strip()
 
 
+# ─────────────────────────────── Full financial statements ───────────────────────────────
+# Yahoo Finance's fundamentals time series: every line of the income statement, balance sheet and cash-flow
+# statement — annual (about four years) and quarterly (about five quarters), for listings worldwide.
+FIN_ITEMS = {
+    'income': ['TotalRevenue', 'OperatingRevenue', 'CostOfRevenue', 'GrossProfit', 'OperatingExpense', 'SellingGeneralAndAdministration', 'GeneralAndAdministrativeExpense',
+               'SellingAndMarketingExpense', 'ResearchAndDevelopment', 'DepreciationAndAmortizationInIncomeStatement', 'OtherOperatingExpenses', 'OperatingIncome',
+               'InterestIncome', 'InterestExpense', 'NetInterestIncome', 'NetNonOperatingInterestIncomeExpense', 'OtherIncomeExpense', 'OtherNonOperatingIncomeExpenses',
+               'SpecialIncomeCharges', 'TotalUnusualItems', 'PretaxIncome', 'TaxProvision', 'TaxRateForCalcs', 'NetIncomeContinuousOperations', 'NetIncomeDiscontinuousOperations',
+               'MinorityInterests', 'NetIncome', 'NetIncomeCommonStockholders', 'BasicEPS', 'DilutedEPS', 'BasicAverageShares', 'DilutedAverageShares',
+               'EBIT', 'EBITDA', 'NormalizedEBITDA', 'NormalizedIncome', 'ReconciledDepreciation', 'TotalExpenses'],
+    'balance': ['TotalAssets', 'CurrentAssets', 'CashCashEquivalentsAndShortTermInvestments', 'CashAndCashEquivalents', 'OtherShortTermInvestments', 'Receivables', 'AccountsReceivable',
+                'Inventory', 'PrepaidAssets', 'OtherCurrentAssets', 'TotalNonCurrentAssets', 'NetPPE', 'GrossPPE', 'AccumulatedDepreciation', 'GoodwillAndOtherIntangibleAssets',
+                'Goodwill', 'OtherIntangibleAssets', 'InvestmentsAndAdvances', 'LongTermEquityInvestment', 'InvestmentinFinancialAssets', 'NonCurrentDeferredTaxesAssets',
+                'OtherNonCurrentAssets', 'TotalLiabilitiesNetMinorityInterest', 'CurrentLiabilities', 'PayablesAndAccruedExpenses', 'AccountsPayable', 'CurrentProvisions',
+                'CurrentDebtAndCapitalLeaseObligation', 'CurrentDebt', 'OtherCurrentLiabilities', 'TotalNonCurrentLiabilitiesNetMinorityInterest',
+                'LongTermDebtAndCapitalLeaseObligation', 'LongTermDebt', 'LongTermCapitalLeaseObligation', 'LongTermProvisions', 'NonCurrentDeferredTaxesLiabilities',
+                'OtherNonCurrentLiabilities', 'TotalEquityGrossMinorityInterest', 'StockholdersEquity', 'CommonStock', 'AdditionalPaidInCapital', 'RetainedEarnings',
+                'TreasuryStock', 'OtherEquityInterest', 'MinorityInterest', 'TotalCapitalization', 'TotalDebt', 'NetDebt', 'WorkingCapital', 'InvestedCapital',
+                'TangibleBookValue', 'CapitalLeaseObligations', 'ShareIssued', 'OrdinarySharesNumber'],
+    'cashflow': ['OperatingCashFlow', 'NetIncomeFromContinuingOperations', 'DepreciationAndAmortization', 'DeferredTax', 'StockBasedCompensation', 'OtherNonCashItems',
+                 'ChangeInWorkingCapital', 'ChangeInReceivables', 'ChangeInInventory', 'ChangeInPayable', 'ChangeInOtherCurrentAssets', 'ChangeInOtherCurrentLiabilities',
+                 'TaxesRefundPaid', 'InvestingCashFlow', 'CapitalExpenditure', 'NetPPEPurchaseAndSale', 'PurchaseOfPPE', 'SaleOfPPE', 'NetBusinessPurchaseAndSale',
+                 'PurchaseOfBusiness', 'NetInvestmentPurchaseAndSale', 'PurchaseOfInvestment', 'SaleOfInvestment', 'InterestReceivedCFI', 'DividendsReceivedCFI',
+                 'NetOtherInvestingChanges', 'FinancingCashFlow', 'NetIssuancePaymentsOfDebt', 'IssuanceOfDebt', 'RepaymentOfDebt', 'NetCommonStockIssuance',
+                 'IssuanceOfCapitalStock', 'RepurchaseOfCapitalStock', 'CashDividendsPaid', 'InterestPaidCFF', 'NetOtherFinancingCharges', 'ChangesInCash',
+                 'EffectOfExchangeRateChanges', 'BeginningCashPosition', 'EndCashPosition', 'FreeCashFlow', 'IncomeTaxPaidSupplementalData', 'InterestPaidSupplementalData'],
+}
+YF_SUFFIX = {'NSE': '.NS', 'BSE': '.BO', 'NASDAQ': '', 'NYSE': '', 'AMEX': '', 'LSE': '.L', 'XETR': '.DE', 'TSE': '.T', 'HKEX': '.HK', 'TSX': '.TO', 'ASX': '.AX',
+             'EURONEXT': '.PA', 'SIX': '.SW', 'KRX': '.KS', 'TWSE': '.TW', 'SGX': '.SI', 'BMFBOVESPA': '.SA', 'JSE': '.JO', 'MIL': '.MI', 'BME': '.MC'}
+
+
+def yf_symbol(tv: str) -> Optional[str]:
+    ex, _, t = str(tv).partition(':')
+    if ex not in YF_SUFFIX or not t:
+        return None
+    if ex == 'HKEX': t = t.zfill(4)
+    return t.replace('.', '-') + YF_SUFFIX[ex] if ex in ('NASDAQ', 'NYSE', 'AMEX') else t + YF_SUFFIX[ex]
+
+
+def yahoo_statements(h: Http, ysym: str) -> dict:
+    """{'annual': {stmt: {item: {date: value}}}, 'quarterly': {...}, 'currency'}"""
+    out = {'annual': {}, 'quarterly': {}}; ccy = None
+    p2 = int(NOW.timestamp()); p1 = p2 - 12 * 365 * 86400
+    for freq in ('annual', 'quarterly'):
+        types = ','.join(freq + it for st in FIN_ITEMS.values() for it in st)
+        last = None
+        for host in ('query2', 'query1'):
+            try:
+                j = h.get(f'https://{host}.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{quote(ysym)}?symbol={quote(ysym)}&type={types}&period1={p1}&period2={p2}&merge=false&padTimeSeries=false&lang=en-US&region=US',
+                          headers={'Accept': 'application/json'}, tries=2)
+                res = ((j or {}).get('timeseries') or {}).get('result') or []
+                for r in res:
+                    t = ((r.get('meta') or {}).get('type') or [''])[0]
+                    vals = r.get(t) or []
+                    item = t[len(freq):]
+                    st = next((k for k, v in FIN_ITEMS.items() if item in v), None)
+                    if not st: continue
+                    series = {}
+                    for v in vals:
+                        if not v or v.get('reportedValue') is None: continue
+                        series[v.get('asOfDate')] = (v['reportedValue'] or {}).get('raw')
+                        ccy = ccy or v.get('currencyCode')
+                    if series:
+                        out[freq].setdefault(st, {})[item] = series
+                last = None; break
+            except Exception as e:
+                last = e
+        if last and not out[freq]:
+            raise RuntimeError(f'{ysym}: {last}')
+    out['currency'] = ccy
+    return out
+
+
+def financials_job(h: Http, out: str, budget_s: int = 420, per_run: int = 350) -> dict:
+    """statements for the largest listings (NSE 500, US 500, other markets' leaders), oldest files first"""
+    t0 = time.time()
+    uni = []
+    for market, n in (('india', 500), ('america', 500), ('uk', 60), ('germany', 40), ('japan', 60), ('hongkong', 40), ('canada', 40), ('australia', 40)):
+        try:
+            body = {'filter': [{'left': 'type', 'operation': 'equal', 'right': 'stock'}, {'left': 'is_primary', 'operation': 'equal', 'right': True}],
+                    'columns': ['name'], 'sort': {'sortBy': 'market_cap_basic', 'sortOrder': 'desc'}, 'range': [0, n]}
+            if h.fake:
+                j = h.get(f'https://scanner.tradingview.com/{market}/scan#' + json.dumps(body))
+            else:
+                r = h.s.post(f'https://scanner.tradingview.com/{market}/scan', data=json.dumps(body), headers={'Content-Type': 'text/plain;charset=UTF-8', 'Origin': 'https://www.tradingview.com'}, timeout=30)
+                r.raise_for_status(); j = r.json()
+            uni += [d['s'] for d in (j or {}).get('data') or [] if d.get('s')]
+        except Exception as e:
+            print(f'[financials] universe {market}: {e}', file=sys.stderr)
+    idx = read(out, 'fin/index.json') or {}
+    have = idx.get('symbols') or {}
+    todo = sorted([s for s in uni if yf_symbol(s)], key=lambda s: (have.get(s) or {}).get('at', ''))
+    done = fail = 0
+    for tv in todo[:per_run]:
+        if time.time() - t0 > budget_s: break
+        ys = yf_symbol(tv)
+        try:
+            d = yahoo_statements(h, ys)
+            if not d['annual'] and not d['quarterly']:
+                fail += 1; continue
+            d.update({'symbol': tv, 'yahoo': ys, 'source': 'Yahoo Finance (fundamentals time series)', '_generated': ISO_NOW})
+            write(out, f"fin/{tv.replace(':', '_')}.json", d)
+            have[tv] = {'at': ISO_NOW, 'ccy': d.get('currency'), 'years': len(next(iter(d['annual'].get('income', {}).values()), {}))}
+            done += 1
+        except Exception as e:
+            fail += 1
+            if fail > 25 and done == 0: raise
+    write(out, 'fin/index.json', {'symbols': have})
+    if not have:
+        raise RuntimeError('no statements collected')
+    return {'updated': done, 'failed': fail, 'covered': len(have)}
+
+
+# ─────────────────────────────── Every listed company, with its listing date ───────────────────────────────
+def _csv_rows(text: str) -> list:
+    import csv
+    return [{(k or '').strip(): (v or '').strip() for k, v in r.items()} for r in csv.DictReader(io.StringIO(text))]
+
+
+def listings_job(h: Http, out: str) -> dict:
+    """NSE main board + SME (symbol, name, ISIN, listing date) and the US (Nasdaq screener: IPO year, sector)"""
+    res, errs = {}, []
+    nse = []
+    for url, board in (('https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv', 'Main board'), ('https://nsearchives.nseindia.com/emerge/corporates/content/SME_EQUITY_L.csv', 'SME')):
+        try:
+            t = h.get(url, headers={'Referer': 'https://www.nseindia.com/'}, as_='text', timeout=60)
+            for r in _csv_rows(t):
+                sym = r.get('SYMBOL'); name = r.get('NAME OF COMPANY') or r.get('NAME_OF_COMPANY')
+                d = pdate(r.get('DATE OF LISTING') or r.get('DATE_OF_LISTING') or r.get(' DATE OF LISTING'))
+                if sym and name:
+                    nse.append({'sym': sym, 'name': name, 'isin': r.get('ISIN NUMBER') or r.get('ISIN_NUMBER'), 'listed': d, 'series': r.get('SERIES'), 'board': board,
+                                'faceValue': num(r.get('FACE VALUE') or r.get('FACE_VALUE'))})
+        except Exception as e:
+            errs.append(f'NSE {board}: {e}')
+    if nse:
+        nse.sort(key=lambda r: r['listed'] or '9999')
+        write(out, 'listings/nse.json', {'rows': nse, 'source': 'NSE list of securities (EQUITY_L, SME_EQUITY_L)'})
+        res['nse'] = len(nse)
+    try:
+        j = h.get('https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25000&download=true', headers={'Accept': 'application/json', 'Origin': 'https://www.nasdaq.com', 'Referer': 'https://www.nasdaq.com/'}, timeout=90)
+        rows = (((j or {}).get('data') or {}).get('rows')) or []
+        us = [{'sym': r.get('symbol', '').strip(), 'name': r.get('name'), 'ipoYear': int(r['ipoyear']) if str(r.get('ipoyear') or '').isdigit() else None,
+               'country': r.get('country') or None, 'sector': r.get('sector') or None, 'industry': r.get('industry') or None} for r in rows if r.get('symbol')]
+        if us:
+            write(out, 'listings/us.json', {'rows': us, 'source': 'Nasdaq stock screener (all US-listed shares)'})
+            res['us'] = len(us)
+    except Exception as e:
+        errs.append(f'Nasdaq: {e}')
+    if not res:
+        raise RuntimeError('; '.join(errs) or 'no listings')
+    if errs: res['errors'] = errs
+    return res
+
+
 # ─────────────────────────────── IPO intermediaries (from the offer document) ───────────────────────────────
 # Every Indian offer document has a "GENERAL INFORMATION" chapter naming everyone who works on the issue.
 IPOI_ROLES = [
@@ -506,45 +660,130 @@ _FIRM = re.compile(r'(limited|ltd\.?|llp|private|pvt\.?|& co\.?|and co\.?|associ
 _STOP = re.compile(r'^(address|tel|telephone|e-?mail|website|investor grievance|contact person|sebi registration|cin\b|registration no|fax|\+?\d|www\.|http)', re.I)
 
 
+IPOI_PV = 2      # parser version: documents read by an older parser are read again
+_NOT_FIRM = re.compile(r'(stock exchange|bse limited|national stock exchange|securities and exchange board|reserve bank|depository|npci|national payments|'
+                       r'registrar of companies|ministry of|government of|\bsebi\b|our company|the company|selling shareholder|promoter|wilful|clearing member|'
+                       r'as mentioned|see “|see "|page \d|section titled|in this case|which is|who has|who have|registered with)', re.I)
+_BAD_START = re.compile(r'^(being|in |this |the |a |an |any |and |or |of |for |to |with |by |namely|together|for |\(|“|"|bank\(s\)|regulations|account|proceeds|offer|issue|'
+                        r'parties|underwriter|registrar|syndicate|sponsor|escrow|refund|public|statutory|legal|bankers?|book|lead|merchant|monitoring|market maker|'
+                        r'chartered|peer|company|stock|date|tel|e-?mail|website|contact|investor|sebi|cin|address)\b', re.I)
+FIRM_NAME = re.compile(r"[A-Z][A-Za-z0-9&.,'’()\- ]{1,90}?(?:Private Limited|Pvt\.? Ltd\.?|Limited|Ltd\.?|LLP|& Co\.?|and Co\.?|& Associates|Associates|Advocates(?: & Solicitors)?|Partners|Solicitors)\b")
+_TOC = re.compile(r'(table of contents|^\s*contents\s*$)', re.I | re.M)
+
+
+def _clean_firm(n: str) -> str:
+    n = re.sub(r'\s+', ' ', n or '').strip(' ,;:.*')
+    n = re.sub(r'\s*\((?:formerly|earlier)[^)]*\)?\s*$', '', n, flags=re.I)        # "(formerly known as …)"
+    n = re.sub(r'^(?:and|namely|being|i\.e\.)\s+', '', n, flags=re.I)
+    return n.strip(' ,;:.*')
+
+
+def _ok_firm(n: str, issuer: str = '') -> bool:
+    if not n or len(n) < 5 or len(n) > 85 or _BAD_START.match(n) or _NOT_FIRM.search(n):
+        return False
+    if not re.match(r'^[A-Z0-9]', n) or n.count(',') > 2 or (len(n.split()) < 2 and not re.match(r'^(trilegal|azb|jsa|khaitan|veritas|induslaw|samvad|argus|saraf|elp|luthra)\b', n, re.I)):
+        return False
+    if re.match(r'^(bank|banks|private|limited|capital|securities)\b', n, re.I) and len(n.split()) <= 2:
+        return False
+    if issuer and re.sub(r'\W', '', n.lower())[:18] == re.sub(r'\W', '', issuer.lower())[:18]:
+        return False
+    return True
+
+
+def _is_toc(t: str) -> bool:
+    return bool(_TOC.search(t or '')) or len(re.findall(r'\S\s+\d{1,3}\s*$', t or '', re.M)) >= 10
+
+
+def _gi_start(pages: list) -> Optional[int]:
+    """page index where the GENERAL INFORMATION chapter starts (not the table of contents)"""
+    for k, t in enumerate(pages):
+        if _is_toc(t):
+            continue
+        if re.search(r'^\s*(?:SECTION\s+[IVX]+\s*[-–:]?\s*)?GENERAL\s+INFORMATION\s*$', t or '', re.M):
+            near = '\n'.join(pages[k:k + 3])
+            if re.search(r'registrar\s*to\s*the\s*(offer|issue)|book\s*running|lead\s*managers?', near, re.I):
+                return k
+    return None
+
+
 def _gi_text(pages: list) -> str:
     """the GENERAL INFORMATION chapter (start page + following pages)"""
-    start = None
-    for k, t in enumerate(pages):
-        if re.search(r'^\s*GENERAL\s+INFORMATION\s*$', t or '', re.M) and re.search(r'registrar\s*to\s*the\s*(offer|issue)|book\s*running|lead\s*manager', t or '', re.I):
-            start = k; break
-    if start is None:
+    start = _gi_start(pages)
+    if start is None:     # some documents have no chapter heading on its own line: the page that lists the parties
         for k, t in enumerate(pages):
-            if re.search(r'registrar\s*to\s*the\s*(offer|issue)', t or '', re.I) and re.search(r'statutory\s*auditor|legal\s*counsel|bankers?\s*to', t or '', re.I):
+            if _is_toc(t) or re.search(r'term\s+description|definitions\s+and\s+abbreviations|conventional\s+and\s+general\s+terms|offer\s+related\s+terms|issue\s+related\s+terms', t or '', re.I):
+                continue
+            if re.search(r'^\s*registrar\s*to\s*the\s*(offer|issue)\b', t or '', re.I | re.M) and re.search(r'^\s*(statutory\s*auditors?|legal\s*counsel|bankers?\s*to)', t or '', re.I | re.M):
                 start = k; break
     if start is None:
         return ''
     return '\n'.join(pages[start:start + 9])
 
 
-def parse_intermediaries(text: str) -> dict:
-    """role → list of firm names read from the chapter (first firm-like lines after each heading)"""
+# the definitions table ("Offer related terms") names most parties in one sentence each
+DEF_TERMS = [
+    ('brlm', r'(?:“|")?(?:Book Running Lead Managers?|BRLMs?|Lead Managers?)(?:”|")?[^\n]{0,60}?(?:\n[^\n]{0,120}){0,2}?'),
+    ('registrar', r'(?:“|")?Registrar to the (?:Offer|Issue)(?:”|")?'),
+    ('sponsor_bank', r'(?:“|")?Sponsor Banks?(?:\(s\))?(?:”|")?'),
+    ('bankers_offer', r'(?:“|")?(?:Escrow Collection Banks?|Public (?:Offer|Issue) Account Banks?|Refund Banks?|Bankers? to the (?:Offer|Issue))(?:\(s\))?(?:”|")?'),
+    ('syndicate', r'(?:“|")?Syndicate Members?(?:”|")?'),
+    ('monitoring_agency', r'(?:“|")?Monitoring Agency(?:”|")?'),
+    ('statutory_auditor', r'(?:“|")?(?:Statutory )?Auditors?(?: of our Company| to our Company)?(?:”|")?'),
+    ('market_maker', r'(?:“|")?Market Makers?(?:”|")?'),
+    ('underwriter', r'(?:“|")?Underwriters?(?:”|")?'),
+]
+
+
+def _defs_roles(text: str, issuer: str = '') -> dict:
+    flat = re.sub(r'[ \t]+', ' ', text or '')
+    out = {}
+    for key, term in DEF_TERMS:
+        for m in re.finditer(r'(?m)^\s*' + term + r'(?:\s+or\s+(?:“|")?[A-Za-z’\' ]{2,30}(?:”|")?)?\s', flat):
+            win = re.split(r'\n\s*[“"]', flat[m.end():m.end() + 420])[0].replace('\n', ' ')
+            win = re.split(r'(?<=[a-z\)])\.\s+[A-Z]|\s(?:Term|Description)\s', win)[0]
+            win = re.sub(r'\((?:formerly|earlier)[^)]*\)', ' ', win, flags=re.I)
+            anchor = re.search(r'(?:namely|in this case being|in this case|being|i\.e\.|viz\.?)[,:]?\s+', win, re.I)
+            if re.match(r'\s*[A-Z][\w&.\' ]{2,60}?(?:Limited|LLP|Ltd)', win):
+                seg = win           # the definition is just the firm's name
+            elif anchor:
+                seg = win[anchor.end():]
+            else:
+                continue
+            names = [_clean_firm(x) for x in FIRM_NAME.findall(seg[:300])]
+            names = [n for n in names if _ok_firm(n, issuer)]
+            if names:
+                out.setdefault(key, [])
+                out[key] += [n for n in names if n.lower() not in [y.lower() for y in out[key]]]
+    return out
+
+
+def parse_intermediaries(text: str, issuer: str = '') -> dict:
+    """role → list of firm names read from the chapter (firm-like lines after each heading)"""
     lines = [re.sub(r'\s+', ' ', l).strip() for l in (text or '').splitlines()]
     lines = [l for l in lines if l]
+    head = lambda l, rx: re.match(r'^(the\s+)?(' + rx + r')\b[\s:*()a-z,/&-]*$', l, re.I)
     out = {}
     for i, l in enumerate(lines):
         if len(l) > 140:
             continue
         for key, label, rx in IPOI_ROLES:
-            m = re.match(r'^(the\s+)?(' + rx + r')\b[\s:*()a-z]*$', l, re.I)
-            if not m:
+            if not head(l, rx):
                 continue
             names = []
-            for nxt in lines[i + 1:i + 14]:
-                if any(re.match(r'^(the\s+)?(' + r2 + r')\b[\s:*()a-z]*$', nxt, re.I) for _, _, r2 in IPOI_ROLES):
+            for nxt in lines[i + 1:i + 16]:
+                if any(head(nxt, r2) for _, _, r2 in IPOI_ROLES):
                     break
                 if _STOP.match(nxt) or len(nxt) > 110 or len(nxt) < 4:
                     continue
                 if re.match(r'^(chartered accountants?|advocates?( (and|&) solicitors)?|solicitors|statutory auditors?|peer review(ed)? auditors?|legal counsel.*|firm registration.*|icai firm.*)$', nxt, re.I):
                     continue
-                if _FIRM.search(nxt) and not re.search(r'\b(road|floor|tower|building|nagar|marg|street|plot|sector|mumbai\s*\d|delhi\s*\d|india\s*\d|maharashtra|karnataka|gujarat)\b', nxt, re.I):
-                    nm = re.sub(r'\*+$', '', nxt).strip(' ,;:')
-                    if nm not in names:
-                        names.append(nm)
+                if _FIRM.search(nxt) and not re.search(r'\b(road|floor|tower|building|nagar|marg|street|plot|sector|lane|park|complex|chambers|house|mumbai\s*[-–]?\s*\d|delhi\s*[-–]?\s*\d|india\s*\d|maharashtra|karnataka|gujarat|telangana|tamil nadu|west bengal|haryana)\b', nxt, re.I):
+                    whole = re.sub(r'\((?:formerly|earlier)[^)]*\)?', ' ', re.sub(r',?\s*chartered accountants?$', '', nxt, flags=re.I), flags=re.I)
+                    parts = FIRM_NAME.findall(whole) if re.search(r'(limited|llp|ltd)\W.*\b(and|,)\b.*(limited|llp|ltd)', whole, re.I) else [whole]
+                    for nm in parts:
+                        nm = _clean_firm(nm)
+                        if (_ok_firm(nm, issuer) or (len(nm.split()) == 1 and re.match(r'^[A-Z][a-z]+$', nm) and key.startswith('legal'))) and nm not in names:
+                            names.append(nm)
                 if len(names) >= 6:
                     break
             if names:
@@ -571,18 +810,24 @@ def offer_doc_pdf(h: Http, url: str) -> Optional[bytes]:
     return b if b[:4] == b'%PDF' else None
 
 
-def intermediaries_from_pdf(data: bytes) -> dict:
+def intermediaries_from_pdf(data: bytes, issuer: str = '') -> dict:
     from pypdf import PdfReader
     r = PdfReader(io.BytesIO(data)); pages = []
     for k, pg in enumerate(r.pages):
-        if k >= 160: break
+        if k >= 220: break
         try: pages.append(pg.extract_text() or '')
         except Exception: pages.append('')
-        if k > 20 and k % 10 == 0 and _gi_text(pages) and len(pages) > 30:   # stop once the chapter is in hand
-            g = _gi_text(pages)
-            if g.count('\n') > 150: break
+        if k >= 40 and k % 5 == 0:       # stop once the chapter (and the pages after its start) are in hand
+            st = _gi_start(pages)
+            if st is not None and len(pages) >= st + 9: break
     g = _gi_text(pages)
-    return {'roles': parse_intermediaries(g), 'pages': len(r.pages), 'found': bool(g), '_text': g}
+    roles = parse_intermediaries(g, issuer)
+    for key, v in _defs_roles('\n'.join(pages[:40]), issuer).items():      # definitions fill the gaps
+        roles.setdefault(key, [])
+        low = [y.lower() for y in roles[key]]
+        roles[key] += [x for x in v if x.lower() not in low and not any(x.lower() in y or y in x.lower() for y in low)]
+    roles = {k: v[:8] for k, v in roles.items() if v}
+    return {'roles': roles, 'pages': len(r.pages), 'found': bool(g) or bool(roles), 'pv': IPOI_PV, '_text': g, '_defs': '\n'.join(pages[:40])}
 
 
 def ipo_intermediaries(h: Http, out: str, live: list, filings: list, budget_s: int = 420) -> dict:
@@ -605,16 +850,16 @@ def ipo_intermediaries(h: Http, out: str, live: list, filings: list, budget_s: i
         todo.append({'name': f['name'], 'sym': None, 'status': 'Filed with SEBI', 'ex': None, 'kind': f.get('kind'), 'date': f.get('date'), 'url': f['url'], 'nse': {}})
     for t in todo:
         o = old.get(t['url']) if t['url'] else None
-        if o and o.get('found') is not None:
-            roles = dict(o.get('docRoles') or {})
+        if o and o.get('found') is not None and o.get('pv') == IPOI_PV:
+            roles = dict(o.get('docRoles') or {}); t['found'] = o.get('found'); t['pages'] = o.get('pages'); t['pv'] = IPOI_PV
         elif t['url'] and time.time() - t0 < budget_s:
             roles = {}
             try:
                 b = offer_doc_pdf(h, t['url'])
                 if b:
-                    r = intermediaries_from_pdf(b); roles = r['roles']; t['found'] = r['found']; t['pages'] = r['pages']
-                    if os.environ.get('QX_DEBUG_IPOI') and len([x for x in docs if x.get('_text')]) < 2:
-                        t['_text'] = r['_text'][:20000]
+                    r = intermediaries_from_pdf(b, re.sub(r'\s*-\s*notice.*$', '', t['name'], flags=re.I)); roles = r['roles']; t['found'] = r['found']; t['pages'] = r['pages']; t['pv'] = IPOI_PV
+                    if os.environ.get('QX_DEBUG_IPOI') and len([x for x in docs if x.get('_text')]) < 3:
+                        t['_text'] = r['_text'][:30000]; t['_defs'] = r['_defs'][:60000]
                 else:
                     t['found'] = False
             except Exception as e:
@@ -636,7 +881,7 @@ def ipo_intermediaries(h: Http, out: str, live: list, filings: list, budget_s: i
                 key = (k, re.sub(r'\s+', ' ', n).strip())
                 count[key] = count.get(key, 0) + 1
     league = sorted([{'role': k, 'name': n, 'issues': c} for (k, n), c in count.items()], key=lambda x: -x['issues'])[:200]
-    write(out, 'ipo/intermediaries.json', {'labels': labels, 'docs': [{k: v for k, v in d.items() if k != '_text' or os.environ.get('QX_DEBUG_IPOI')} for d in docs], 'league': league, 'errors': fails[:20]})
+    write(out, 'ipo/intermediaries.json', {'labels': labels, 'docs': [{k: v for k, v in d.items() if k not in ('_text', '_defs') or os.environ.get('QX_DEBUG_IPOI')} for d in docs], 'league': league, 'errors': fails[:20]})
     return {'issues': len(docs), 'with_roles': sum(1 for d in docs if d['roles']), 'from_documents': sum(1 for d in docs if d.get('docRoles'))}
 
 
@@ -1028,6 +1273,16 @@ def run(out: str, jobs: list, h: Http) -> dict:
                 d = bse_corp(h)
             write(out, 'corp/nse.json', d); return {'actions': len(d['actions']), 'meetings': len(d['meetings']), 'source': d['source']}
         step('corp_nse', corp)
+    if 'listings' in jobs:
+        def lst():
+            prev = read(out, 'listings/nse.json') or {}
+            at = prev.get('_generated')
+            if at and (NOW - dt.datetime.fromisoformat(str(at).replace('Z', '+00:00'))).total_seconds() < 20 * 3600 and '--force' not in sys.argv:
+                return {'skipped': 'fresh (refreshed once a day)'}
+            return listings_job(h, out)
+        step('listings', lst)
+    if 'financials' in jobs:
+        step('financials', lambda: financials_job(h, out))
     if 'sectors' in jobs:
         def sect():
             prev = read(out, 'sectors/history.json') or {}
@@ -1042,7 +1297,7 @@ def run(out: str, jobs: list, h: Http) -> dict:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[1])
-    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors')
+    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors,financials,listings')
     a = ap.parse_args(argv)
     st = run(a.out, [j.strip() for j in a.jobs.split(',') if j.strip()], Http())
     print(json.dumps(st, indent=1))
