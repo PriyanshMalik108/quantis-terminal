@@ -31,7 +31,7 @@ window.QX_SITE_CONFIG = {
   // Built-in data proxy for every visitor (IPO calendars, DRHPs, NSE / SEC documents, logos on reports).
   // Deploy server/data-proxy once (free Cloudflare Worker — see docs/DATA-PROXY.md) and paste its address here,
   // e.g. "https://quantis-data.yourname.workers.dev". Visitors never need to set anything up.
-  dataProxy: "",
+  dataProxy: "https://hello-world-royal-leaf-37c9.priyanshmalik14082005.workers.dev",   // Cloudflare Worker (server/data-proxy/worker.js), free plan
   // Automatic data feed published by the GitHub Action in this repository (.github/workflows/quantis-data.yml).
   // Worked out automatically on GitHub Pages (owner.github.io/repo). Set it only for a custom domain:
   // dataRepo: "your-github-name/your-repo",

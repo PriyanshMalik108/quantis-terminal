@@ -1121,15 +1121,18 @@ def form4_parse(xml: str) -> list:
     return out
 
 
-def sec_form4(h: Http, limit: int = 60) -> list:
+def sec_form4(h: Http, limit: int = 150) -> list:
     contact = sec_contact()
     hdr = {'User-Agent': f'Quantis Terminal {contact}'}
-    feed = h.get('https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=include&start=0&count=100&output=atom', headers=hdr, as_='text')
-    links = []
-    for m in re.finditer(r'<link[^>]+href="(https://www\.sec\.gov/Archives/edgar/data/(\d+)/(\d{18})/[^"]+-index\.htm)"', feed):
-        key = (m.group(2), m.group(3))
-        if key not in [l[:2] for l in links]:
-            links.append((m.group(2), m.group(3), m.group(1)))
+    links, accs = [], set()
+    for start in (0, 100, 200):
+        feed = h.get(f'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=include&start={start}&count=100&output=atom', headers=hdr, as_='text')
+        for m in re.finditer(r'<link[^>]+href="(https://www\.sec\.gov/Archives/edgar/data/(\d+)/(\d{18})/[^"]+-index\.htm)"', feed):
+            # each filing appears twice in the feed (reporting person and issuer): keep one per accession number
+            if m.group(3) not in accs:
+                accs.add(m.group(3)); links.append((m.group(2), m.group(3), m.group(1)))
+        if len(links) >= limit or h.fake:
+            break
     out = []
     for cik, acc, _ in links[:limit]:
         try:
@@ -1458,7 +1461,17 @@ def run(out: str, jobs: list, h: Http) -> dict:
         def pledge_in():
             rows = nse_pledge(h, read(out, 'pledge/nse.json')); write(out, 'pledge/nse.json', {'rows': rows}); return {'rows': len(rows)}
         def form4():
-            rows = sec_form4(h); write(out, 'insider/us.json', {'trades': rows}); return {'trades': len(rows)}
+            rows = sec_form4(h)
+            # keep a rolling 45-day history: the SEC feed only shows the latest few hundred filings
+            old = (read(out, 'insider/us.json') or {}).get('trades') or []
+            cut = (NOW - dt.timedelta(days=45)).date().isoformat(); seen = set(); merged = []
+            for t in rows + old:
+                k = (t.get('sym'), t.get('person'), t.get('date'), t.get('qty'), t.get('type'))
+                if k in seen or (t.get('date') or '9') < cut:
+                    continue
+                seen.add(k); merged.append(t)
+            merged.sort(key=lambda t: t.get('date') or '', reverse=True)
+            write(out, 'insider/us.json', {'trades': merged[:1500]}); return {'trades': len(merged), 'new': len(rows)}
         step('insider_nse', insider_in); step('deals_nse', deals_in); step('pledge_nse', pledge_in); step('insider_us', form4)
     if 'corp' in jobs:
         def corp():
