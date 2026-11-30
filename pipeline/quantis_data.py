@@ -1253,6 +1253,82 @@ def sectors(h: Http) -> dict:
 
 # ─────────────────────────────── main ───────────────────────────────
 # ---------------------------------------------------------------- v5.8: money flows, shareholding, economic calendar
+def fno_oi(h: Http, out: str) -> dict:
+    """F&O open-interest analytics from NSE's daily derivatives bhavcopy (UDiFF, a static archive file — no API session):
+    for every F&O underlying: futures price and OI change → long build-up / short build-up / short covering / long unwinding,
+    put-call ratio by open interest and max pain for the nearest option expiry."""
+    import csv, io, zipfile
+    raw, day = None, None
+    for back in range(0, 8):
+        d = (NOW - dt.timedelta(days=back)).date()
+        if d.weekday() >= 5:
+            continue
+        try:
+            raw = h.get(f'https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_{d.strftime("%Y%m%d")}_F_0000.csv.zip', as_='bytes', tries=2)
+            if raw and raw[:2] == b'PK':
+                day = d; break
+        except Exception:
+            raw = None
+    if not day:
+        raise RuntimeError('NSE derivatives bhavcopy not available for the last week')
+    prev = read(out, 'fno/oi.json') or {}
+    if prev.get('date') == day.isoformat() and '--force' not in sys.argv:
+        return {'skipped': 'already have ' + day.isoformat(), 'rows': len(prev.get('rows', []))}
+    z = zipfile.ZipFile(io.BytesIO(raw)); name = [n for n in z.namelist() if n.lower().endswith('.csv')][0]
+    rd = csv.DictReader(io.StringIO(z.read(name).decode('utf8', 'ignore')))
+    fut, opt = {}, {}
+    f = lambda r, k: num(r.get(k))
+    for r in rd:
+        t = (r.get('FinInstrmTp') or '').strip(); sym = (r.get('TckrSymb') or '').strip()
+        if not sym:
+            continue
+        exp = (r.get('XpryDt') or '').strip()
+        if t in ('STF', 'IDF'):
+            o = fut.setdefault(sym, {'kind': 'index' if t == 'IDF' else 'stock', 'oi': 0, 'doi': 0, 'vol': 0, 'near': None})
+            o['oi'] += f(r, 'OpnIntrst') or 0; o['doi'] += f(r, 'ChngInOpnIntrst') or 0; o['vol'] += f(r, 'TtlTradgVol') or 0
+            if o['near'] is None or exp < o['near'][0]:
+                o['near'] = (exp, f(r, 'ClsPric') or f(r, 'SttlmPric'), f(r, 'PrvsClsgPric'), f(r, 'UndrlygPric'))
+        elif t in ('STO', 'IDO'):
+            o = opt.setdefault(sym, {})
+            k = f(r, 'StrkPric'); side = (r.get('OptnTp') or '').strip().upper(); oi = f(r, 'OpnIntrst') or 0
+            if k is None or side not in ('CE', 'PE'):
+                continue
+            e = o.setdefault(exp, {'CE': {}, 'PE': {}, 'ce': 0, 'pe': 0})
+            e[side][k] = e[side].get(k, 0) + oi; e[side.lower()] += oi
+    rows = []
+    for sym, o in fut.items():
+        exp, cl, pc, und = o['near']
+        pchg = (cl / pc - 1) * 100 if cl and pc else None
+        oi0 = o['oi'] - o['doi']; oichg = o['doi'] / oi0 * 100 if oi0 > 0 else None
+        if pchg is None or oichg is None:
+            sig = None
+        elif oichg >= 0:
+            sig = 'Long build-up' if pchg >= 0 else 'Short build-up'
+        else:
+            sig = 'Short covering' if pchg >= 0 else 'Long unwinding'
+        row = {'sym': sym, 'kind': o['kind'], 'expiry': exp, 'fut': cl, 'spot': und, 'chg': round(pchg, 2) if pchg is not None else None,
+               'oi': int(o['oi']), 'oiChg': int(o['doi']), 'oiChgPct': round(oichg, 2) if oichg is not None else None, 'vol': int(o['vol']), 'signal': sig}
+        ex = opt.get(sym)
+        if ex:
+            ce = sum(e['ce'] for e in ex.values()); pe = sum(e['pe'] for e in ex.values())
+            row['pcr'] = round(pe / ce, 2) if ce else None
+            near = ex[sorted(ex)[0]]; ks = sorted(set(near['CE']) | set(near['PE']))
+            if ks:
+                pain = lambda K: sum(oi * max(0, K - k) for k, oi in near['CE'].items()) + sum(oi * max(0, k - K) for k, oi in near['PE'].items())
+                row['maxPain'] = min(ks, key=pain); row['optExpiry'] = sorted(ex)[0]
+                row['topCallOI'] = max(near['CE'].items(), key=lambda x: x[1])[0] if near['CE'] else None
+                row['topPutOI'] = max(near['PE'].items(), key=lambda x: x[1])[0] if near['PE'] else None
+        rows.append(row)
+    if not rows:
+        raise RuntimeError('derivatives bhavcopy had no futures rows')
+    rows.sort(key=lambda r: -(r['oi'] or 0))
+    write(out, 'fno/oi.json', {'date': day.isoformat(), 'source': 'NSE derivatives bhavcopy (UDiFF)', 'rows': rows})
+    cnt = {}
+    for r in rows:
+        cnt[r['signal']] = cnt.get(r['signal'], 0) + 1
+    return {'date': day.isoformat(), 'rows': len(rows), 'signals': cnt}
+
+
 def fii_dii(h: Http, out: str) -> dict:
     """NSE's daily FII/FPI and DII cash-market activity, accumulated into a history (NSE shows one day at a time)."""
     rows = h.nse('fiidiiTradeReact')
@@ -1417,13 +1493,15 @@ def run(out: str, jobs: list, h: Http) -> dict:
         step('shareholding', lambda: shareholding(h, out))
     if 'eco' in jobs:
         step('eco_calendar', lambda: eco_calendar(h, out))
+    if 'fno' in jobs:
+        step('fno_oi', lambda: fno_oi(h, out))
     write(out, 'meta.json', {'jobs': status, 'version': 1})
     return status
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[1])
-    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors,financials,listings,flows,holdings,eco')
+    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors,financials,listings,flows,holdings,eco,fno')
     a = ap.parse_args(argv)
     st = run(a.out, [j.strip() for j in a.jobs.split(',') if j.strip()], Http())
     print(json.dumps(st, indent=1))
