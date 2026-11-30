@@ -1275,7 +1275,7 @@ def fno_oi(h: Http, out: str) -> dict:
     if not day:
         raise RuntimeError('NSE derivatives bhavcopy not available for the last week')
     prev = read(out, 'fno/oi.json') or {}
-    if prev.get('date') == day.isoformat() and '--force' not in sys.argv:
+    if prev.get('date') == day.isoformat() and prev.get('v') == 2 and '--force' not in sys.argv:
         return {'skipped': 'already have ' + day.isoformat(), 'rows': len(prev.get('rows', []))}
     z = zipfile.ZipFile(io.BytesIO(raw)); name = [n for n in z.namelist() if n.lower().endswith('.csv')][0]
     rd = csv.DictReader(io.StringIO(z.read(name).decode('utf8', 'ignore')))
@@ -1305,6 +1305,8 @@ def fno_oi(h: Http, out: str) -> dict:
         oi0 = o['oi'] - o['doi']; oichg = o['doi'] / oi0 * 100 if oi0 > 0 else None
         if pchg is None or oichg is None:
             sig = None
+        elif abs(pchg) >= 20 and o['kind'] == 'stock':
+            sig = 'Adjusted'   # a one-day move this large in a stock future is a bonus / split adjustment, not a trade signal
         elif oichg >= 0:
             sig = 'Long build-up' if pchg >= 0 else 'Short build-up'
         else:
@@ -1325,7 +1327,7 @@ def fno_oi(h: Http, out: str) -> dict:
     if not rows:
         raise RuntimeError('derivatives bhavcopy had no futures rows')
     rows.sort(key=lambda r: -(r['oi'] or 0))
-    write(out, 'fno/oi.json', {'date': day.isoformat(), 'source': 'NSE derivatives bhavcopy (UDiFF)', 'rows': rows})
+    write(out, 'fno/oi.json', {'v': 2, 'date': day.isoformat(), 'source': 'NSE derivatives bhavcopy (UDiFF)', 'rows': rows})
     cnt = {}
     for r in rows:
         cnt[r['signal']] = cnt.get(r['signal'], 0) + 1
