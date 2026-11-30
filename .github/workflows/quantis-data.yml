@@ -49,6 +49,7 @@ jobs:
           SEC_CONTACT: ${{ vars.SEC_CONTACT }}
           # optional: your Cloudflare data proxy address — a second route when NSE / BSE refuse GitHub's servers
           DATA_PROXY: ${{ vars.DATA_PROXY }}
+          QX_DEBUG_IPOI: "1"
         run: |
           JOBS="ipo,options,docs,radar,corp,sectors"
           if [ "${{ github.event.schedule }}" = "*/20 4-10 * * 1-5" ]; then JOBS="options"; fi

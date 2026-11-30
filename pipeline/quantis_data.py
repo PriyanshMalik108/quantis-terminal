@@ -479,6 +479,167 @@ def pdf_text(data: bytes, max_pages: int = 80) -> str:
     return re.sub(r'[ \t]+', ' ', '\n'.join(parts)).strip()
 
 
+# ─────────────────────────────── IPO intermediaries (from the offer document) ───────────────────────────────
+# Every Indian offer document has a "GENERAL INFORMATION" chapter naming everyone who works on the issue.
+IPOI_ROLES = [
+    ('brlm', 'Book running lead managers (merchant bankers)', r'book\s*running\s*lead\s*managers?|lead\s*managers?\s*to\s*the\s*(offer|issue)|merchant\s*bankers?'),
+    ('registrar', 'Registrar to the issue (RTA)', r'registrar\s*to\s*the\s*(offer|issue)'),
+    ('statutory_auditor', 'Statutory auditor', r'statutory\s*auditors?(\s*(of|to)\s*(our|the)\s*company)?'),
+    ('peer_review_auditor', 'Peer-reviewed auditor', r'peer[\s-]*review(ed)?\s*auditors?'),
+    ('legal_company', 'Legal counsel to the company', r'legal\s*(counsel|advisors?)\s*to\s*(our|the)\s*company'),
+    ('legal_brlm', 'Legal counsel to the lead managers', r'legal\s*(counsel|advisors?)\s*to\s*the\s*(book\s*running\s*)?lead\s*managers?|legal\s*counsel\s*to\s*the\s*brlms?'),
+    ('legal_offer', 'Legal counsel to the offer', r'legal\s*(counsel|advisors?)\s*to\s*the\s*(offer|issue)'),
+    ('legal_selling', 'Legal counsel to the selling shareholders', r'legal\s*(counsel|advisors?)\s*to\s*(the\s*)?(promoter\s*)?selling\s*shareholders?'),
+    ('bankers_offer', 'Bankers to the offer (escrow / refund / public-offer account)', r'bankers?\s*to\s*the\s*(offer|issue)|escrow\s*collection\s*bank|public\s*(offer|issue)\s*account\s*bank|refund\s*bank'),
+    ('sponsor_bank', 'Sponsor bank (UPI)', r'sponsor\s*banks?'),
+    ('company_bankers', 'Bankers to the company', r'bankers?\s*to\s*(our|the)\s*company'),
+    ('syndicate', 'Syndicate members', r'syndicate\s*members?'),
+    ('monitoring_agency', 'Monitoring agency', r'monitoring\s*agency'),
+    ('market_maker', 'Market maker (SME)', r'market\s*makers?'),
+    ('underwriter', 'Underwriters', r'underwriters?\b'),
+    ('rating_agency', 'Credit rating / IPO grading agency', r'credit\s*rating\s*agency|ipo\s*grading|grading\s*agency'),
+    ('trustee', 'Debenture trustee', r'debenture\s*trustees?'),
+    ('expert', 'Experts (independent chartered accountant, valuers…)', r'independent\s*chartered\s*accountant|experts?\s*to\s*the\s*(offer|issue)'),
+    ('cs', 'Company secretary and compliance officer', r'company\s*secretary\s*(and|&)\s*compliance\s*officer'),
+]
+_FIRM = re.compile(r'(limited|ltd\.?|llp|private|pvt\.?|& co\.?|and co\.?|associates|advocates|partners|solicitors|bank\b|capital|securities|chartered accountants|co\.\s*llp|legal|law\s*offices|cyril|khaitan|trilegal|azb|shardul|jsa\b|desai|amarchand|crawford|link intime|kfin|bigshare|skyline|cameo|purva|mufg|maashitla)', re.I)
+_STOP = re.compile(r'^(address|tel|telephone|e-?mail|website|investor grievance|contact person|sebi registration|cin\b|registration no|fax|\+?\d|www\.|http)', re.I)
+
+
+def _gi_text(pages: list) -> str:
+    """the GENERAL INFORMATION chapter (start page + following pages)"""
+    start = None
+    for k, t in enumerate(pages):
+        if re.search(r'^\s*GENERAL\s+INFORMATION\s*$', t or '', re.M) and re.search(r'registrar\s*to\s*the\s*(offer|issue)|book\s*running|lead\s*manager', t or '', re.I):
+            start = k; break
+    if start is None:
+        for k, t in enumerate(pages):
+            if re.search(r'registrar\s*to\s*the\s*(offer|issue)', t or '', re.I) and re.search(r'statutory\s*auditor|legal\s*counsel|bankers?\s*to', t or '', re.I):
+                start = k; break
+    if start is None:
+        return ''
+    return '\n'.join(pages[start:start + 9])
+
+
+def parse_intermediaries(text: str) -> dict:
+    """role → list of firm names read from the chapter (first firm-like lines after each heading)"""
+    lines = [re.sub(r'\s+', ' ', l).strip() for l in (text or '').splitlines()]
+    lines = [l for l in lines if l]
+    out = {}
+    for i, l in enumerate(lines):
+        if len(l) > 140:
+            continue
+        for key, label, rx in IPOI_ROLES:
+            m = re.match(r'^(the\s+)?(' + rx + r')\b[\s:*()a-z]*$', l, re.I)
+            if not m:
+                continue
+            names = []
+            for nxt in lines[i + 1:i + 14]:
+                if any(re.match(r'^(the\s+)?(' + r2 + r')\b[\s:*()a-z]*$', nxt, re.I) for _, _, r2 in IPOI_ROLES):
+                    break
+                if _STOP.match(nxt) or len(nxt) > 110 or len(nxt) < 4:
+                    continue
+                if re.match(r'^(chartered accountants?|advocates?( (and|&) solicitors)?|solicitors|statutory auditors?|peer review(ed)? auditors?|legal counsel.*|firm registration.*|icai firm.*)$', nxt, re.I):
+                    continue
+                if _FIRM.search(nxt) and not re.search(r'\b(road|floor|tower|building|nagar|marg|street|plot|sector|mumbai\s*\d|delhi\s*\d|india\s*\d|maharashtra|karnataka|gujarat)\b', nxt, re.I):
+                    nm = re.sub(r'\*+$', '', nxt).strip(' ,;:')
+                    if nm not in names:
+                        names.append(nm)
+                if len(names) >= 6:
+                    break
+            if names:
+                out.setdefault(key, [])
+                out[key] += [n for n in names if n not in out[key]]
+            break
+    return out
+
+
+def offer_doc_pdf(h: Http, url: str) -> Optional[bytes]:
+    """PDF bytes of an offer document: a SEBI filing page (PDF in its viewer frame), a PDF, or an NSE .zip"""
+    if url.lower().endswith('.pdf'):
+        b = h.get(url, as_='bytes', timeout=120); return b if b[:4] == b'%PDF' else None
+    if url.lower().endswith('.zip'):
+        import zipfile
+        z = zipfile.ZipFile(io.BytesIO(h.get(url, headers={'Referer': 'https://www.nseindia.com/'}, as_='bytes', timeout=120)))
+        names = sorted([n for n in z.namelist() if n.lower().endswith('.pdf')], key=lambda n: -z.getinfo(n).file_size)
+        return z.read(names[0]) if names else None
+    page = h.get(url, as_='text')
+    m = re.search(r"file=(https?://[^'\"&]+\.pdf)", page) or re.search(r"(https?://www\.sebi\.gov\.in/sebi_data/attachdocs/[^'\"]+\.pdf)", page)
+    if not m:
+        return None
+    b = h.get(m.group(1), as_='bytes', timeout=120)
+    return b if b[:4] == b'%PDF' else None
+
+
+def intermediaries_from_pdf(data: bytes) -> dict:
+    from pypdf import PdfReader
+    r = PdfReader(io.BytesIO(data)); pages = []
+    for k, pg in enumerate(r.pages):
+        if k >= 160: break
+        try: pages.append(pg.extract_text() or '')
+        except Exception: pages.append('')
+        if k > 20 and k % 10 == 0 and _gi_text(pages) and len(pages) > 30:   # stop once the chapter is in hand
+            g = _gi_text(pages)
+            if g.count('\n') > 150: break
+    g = _gi_text(pages)
+    return {'roles': parse_intermediaries(g), 'pages': len(r.pages), 'found': bool(g), '_text': g}
+
+
+def ipo_intermediaries(h: Http, out: str, live: list, filings: list, budget_s: int = 420) -> dict:
+    """intermediaries for every open / upcoming NSE issue (NSE page + RHP) and for recent SEBI filings (DRHP)"""
+    t0 = time.time(); prev = read(out, 'ipo/intermediaries.json') or {}; old = {d.get('url'): d for d in prev.get('docs', []) if d.get('url')}
+    docs, fails = [], []
+    todo = []
+    for r in live:
+        d = r.get('detail') or {}
+        rhp = next((x['url'] for x in d.get('docs', []) if re.search(r'red herring|rhp|prospectus', x.get('title', ''), re.I)), None)
+        nse_roles = {}
+        if d.get('leadManagers'): nse_roles['brlm'] = [x.strip() for x in re.split(r'\s*(?:,|\band\b|;)\s*(?=[A-Z])', d['leadManagers']) if len(x.strip()) > 3]
+        if d.get('registrar'): nse_roles['registrar'] = [d['registrar']]
+        sb = next((x['v'] for x in d.get('info', []) if re.search(r'sponsor bank', x['k'], re.I)), None)
+        if sb: nse_roles['sponsor_bank'] = [x.strip() for x in re.split(r'\s*(?:,|;|\band\b)\s*', sb) if len(x.strip()) > 3]
+        mm = next((x['v'] for x in d.get('info', []) if re.search(r'market maker', x['k'], re.I)), None)
+        if mm: nse_roles['market_maker'] = [mm]
+        todo.append({'name': r['name'], 'sym': r.get('sym'), 'status': r.get('status'), 'ex': r.get('ex'), 'kind': 'RHP' if rhp else None, 'date': r.get('open'), 'url': rhp, 'nse': nse_roles})
+    for f in filings[:60]:
+        todo.append({'name': f['name'], 'sym': None, 'status': 'Filed with SEBI', 'ex': None, 'kind': f.get('kind'), 'date': f.get('date'), 'url': f['url'], 'nse': {}})
+    for t in todo:
+        o = old.get(t['url']) if t['url'] else None
+        if o and o.get('found') is not None:
+            roles = dict(o.get('docRoles') or {})
+        elif t['url'] and time.time() - t0 < budget_s:
+            roles = {}
+            try:
+                b = offer_doc_pdf(h, t['url'])
+                if b:
+                    r = intermediaries_from_pdf(b); roles = r['roles']; t['found'] = r['found']; t['pages'] = r['pages']
+                    if os.environ.get('QX_DEBUG_IPOI') and len([x for x in docs if x.get('_text')]) < 2:
+                        t['_text'] = r['_text'][:20000]
+                else:
+                    t['found'] = False
+            except Exception as e:
+                fails.append(f"{t['name']}: {e}"); t['found'] = None
+        else:
+            roles = {}
+        t['docRoles'] = roles
+        merged = {}
+        for k, v in list(t['nse'].items()) + list(roles.items()):
+            merged.setdefault(k, [])
+            merged[k] += [x for x in v if x and x.lower() not in [y.lower() for y in merged[k]]]
+        t['roles'] = merged
+        docs.append(t)
+    labels = {k: lbl for k, lbl, _ in IPOI_ROLES}
+    count = {}
+    for d in docs:
+        for k, v in d['roles'].items():
+            for n in v:
+                key = (k, re.sub(r'\s+', ' ', n).strip())
+                count[key] = count.get(key, 0) + 1
+    league = sorted([{'role': k, 'name': n, 'issues': c} for (k, n), c in count.items()], key=lambda x: -x['issues'])[:200]
+    write(out, 'ipo/intermediaries.json', {'labels': labels, 'docs': [{k: v for k, v in d.items() if k != '_text' or os.environ.get('QX_DEBUG_IPOI')} for d in docs], 'league': league, 'errors': fails[:20]})
+    return {'issues': len(docs), 'with_roles': sum(1 for d in docs if d['roles']), 'from_documents': sum(1 for d in docs if d.get('docRoles'))}
+
+
 def nse_docs(h: Http, out: str, symbols: Optional[list] = None, budget_s: int = 900) -> dict:
     t0 = time.time(); syms = symbols or nifty100(h); index = {}; done = 0
     frm = (NOW - dt.timedelta(days=400)).strftime('%d-%m-%Y'); to = NOW.strftime('%d-%m-%Y')
@@ -823,7 +984,10 @@ def run(out: str, jobs: list, h: Http) -> dict:
             try: res['filings'] = sebi_docs(h)
             except Exception as e: errs.append('SEBI: ' + str(e))
             if len(errs) == 2: raise RuntimeError('; '.join(errs))
-            write(out, 'ipo/india.json', dict(res, errors=errs)); return {'live': len(res['live']), 'filings': len(res['filings'])}
+            write(out, 'ipo/india.json', dict(res, errors=errs))
+            try: inter = ipo_intermediaries(h, out, res['live'], res['filings'])
+            except Exception as e: inter = {'error': str(e)[:200]}
+            return {'live': len(res['live']), 'filings': len(res['filings']), 'intermediaries': inter}
         def us():
             prev = read(out, 'ipo/us.json') or {}
             res = {'live': prev.get('live', []), 'past': prev.get('past', []), 'filings': prev.get('filings', [])}; errs = []
