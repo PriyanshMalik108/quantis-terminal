@@ -31,6 +31,11 @@ window.QX_SITE_CONFIG = {
   // enabled: true turns the lock on; checkoutUrl: your payment page; keyHashes: SHA-256 of each licence key
   // (in a terminal:  echo -n "THE-KEY" | sha256sum). The check runs in the visitor's browser, so treat it as a
   // courtesy lock, not real protection — anyone determined can bypass it.
+  // Ownership & IP notice (js/core/ip-notice.js). Fill in registration numbers ONLY once they are granted:
+  // the notice then says "registered" and shows ®. Claiming a trade mark is registered when it is not is an
+  // offence in India (Trade Marks Act 1999, s.107), so leave a field empty until you hold the certificate.
+  ip: { owner: "Priyansh Malik", product: "Quantis Terminal", since: "2026", city: "New Delhi", contact: "",
+        copyrightReg: "", trademarkReg: "", trademarkClasses: "", designReg: "", patentApp: "" },
   pro: {enabled: false, checkoutUrl: "", keyHashes: []},
   // Example (replace null above with your own values):
   // firebase: { apiKey: "AIza…", authDomain: "your-project.firebaseapp.com", projectId: "your-project",

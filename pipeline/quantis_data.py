@@ -660,7 +660,7 @@ _FIRM = re.compile(r'(limited|ltd\.?|llp|private|pvt\.?|& co\.?|and co\.?|associ
 _STOP = re.compile(r'^(address|tel|telephone|e-?mail|website|investor grievance|contact person|sebi registration|cin\b|registration no|fax|\+?\d|www\.|http)', re.I)
 
 
-IPOI_PV = 2      # parser version: documents read by an older parser are read again
+IPOI_PV = 3      # parser version: documents read by an older parser are read again
 _NOT_FIRM = re.compile(r'(stock exchange|bse limited|national stock exchange|securities and exchange board|reserve bank|depository|npci|national payments|'
                        r'registrar of companies|ministry of|government of|\bsebi\b|our company|the company|selling shareholder|promoter|wilful|clearing member|'
                        r'as mentioned|see “|see "|page \d|section titled|in this case|which is|who has|who have|registered with)', re.I)
@@ -672,7 +672,12 @@ _TOC = re.compile(r'(table of contents|^\s*contents\s*$)', re.I | re.M)
 
 
 def _clean_firm(n: str) -> str:
-    n = re.sub(r'\s+', ' ', n or '').strip(' ,;:.*')
+    n = re.sub(r'\s+', ' ', n or '').strip(' ,;:.*$#@')
+    n = re.sub(r'^(?:name|firm name|m/s\.?)\s*:?\s*', '', n, flags=re.I)
+    n = re.sub(r',?\s*chartered(?: accountants?)?$', '', n, flags=re.I)
+    n = re.sub(r'^((?:\S+\s){2,3})\1', r'\1', n + ' ').strip()          # "Jefferies India Jefferies India Private Limited"
+    if n.isupper() and len(n) > 6:
+        n = ' '.join(w if len(w) <= 3 and w not in ('LIMITED',) else w.title() for w in n.split()).replace(' Private Limited', ' Private Limited')
     n = re.sub(r'\s*\((?:formerly|earlier)[^)]*\)?\s*$', '', n, flags=re.I)        # "(formerly known as …)"
     n = re.sub(r'^(?:and|namely|being|i\.e\.)\s+', '', n, flags=re.I)
     return n.strip(' ,;:.*')
@@ -687,7 +692,48 @@ def _ok_firm(n: str, issuer: str = '') -> bool:
         return False
     if issuer and re.sub(r'\W', '', n.lower())[:18] == re.sub(r'\W', '', issuer.lower())[:18]:
         return False
-    return True
+    if re.search(r'\b(towers?|centres?|centers?|bhavan|plaza|mall|estate|heights|square|court|complex|house|road|floor)\b', n, re.I):
+        return False
+    low = [w for w in re.findall(r"[A-Za-z][\w'’-]*", n) if w[0].islower() and w not in ('of', 'and', 'the', 'for', 'de', 'da', 'in')]
+    return len(low) == 0
+
+
+_RTA = re.compile(r'(mufg intime|link intime|kfin|karvy|bigshare|skyline financial|cameo corporate|purva sharegistry|maashitla|integrated registry|alankit|beetal|adroit corporate|niche technologies|satellite corporate)', re.I)
+_ROLE_OK = {
+    'brlm': lambda n: not _RTA.search(n) and not re.search(r'\bbroker centres?\b', n, re.I),
+    'registrar': lambda n: not re.search(r'\bbank\b', n, re.I),
+    'bankers_offer': lambda n: bool(re.search(r'\bbank\b|state bank', n, re.I)),
+    'sponsor_bank': lambda n: bool(re.search(r'\bbank\b', n, re.I)),
+    'company_bankers': lambda n: bool(re.search(r'\bbank\b', n, re.I)),
+    'monitoring_agency': lambda n: bool(re.search(r'rating|crisil|icra|\bcare\b|acuite|brickwork|infomerics|\bbank\b', n, re.I)),
+    'rating_agency': lambda n: bool(re.search(r'rating|crisil|icra|\bcare\b|acuite|brickwork|infomerics', n, re.I)),
+    'statutory_auditor': lambda n: not re.search(r'\bbank\b|limited$', n, re.I),
+    'peer_review_auditor': lambda n: not re.search(r'\bbank\b|limited$', n, re.I),
+    'syndicate': lambda n: not _RTA.search(n),
+    'market_maker': lambda n: not _RTA.search(n),
+    'underwriter': lambda n: not _RTA.search(n),
+}
+
+
+def clean_roles(roles: dict) -> dict:
+    """keep plausible names per role; drop duplicates that differ only in case or a trailing suffix"""
+    out = {}
+    for k, v in (roles or {}).items():
+        if k == 'cs':
+            continue                      # a person, not a firm
+        seen, keep = set(), []
+        for n in v:
+            n = _clean_firm(n)
+            key = re.sub(r'\W|limited|ltd|private|pvt|llp', '', n.lower())
+            single_law = k.startswith('legal') and re.match(r'^[A-Z][a-z]+$', n or '')
+            if not n or key in seen or not _ROLE_OK.get(k, lambda x: True)(n) or not (single_law or _ok_firm(n)) or re.search(r'\bprivate$', n, re.I):
+                continue
+            if any(key and (key in s2 or s2 in key) for s2 in seen):
+                continue
+            seen.add(key); keep.append(n)
+        if keep:
+            out[k] = keep[:8]
+    return out
 
 
 def _is_toc(t: str) -> bool:
@@ -826,7 +872,7 @@ def intermediaries_from_pdf(data: bytes, issuer: str = '') -> dict:
         roles.setdefault(key, [])
         low = [y.lower() for y in roles[key]]
         roles[key] += [x for x in v if x.lower() not in low and not any(x.lower() in y or y in x.lower() for y in low)]
-    roles = {k: v[:8] for k, v in roles.items() if v}
+    roles = clean_roles(roles)
     return {'roles': roles, 'pages': len(r.pages), 'found': bool(g) or bool(roles), 'pv': IPOI_PV, '_text': g, '_defs': '\n'.join(pages[:40])}
 
 
@@ -871,7 +917,7 @@ def ipo_intermediaries(h: Http, out: str, live: list, filings: list, budget_s: i
         for k, v in list(t['nse'].items()) + list(roles.items()):
             merged.setdefault(k, [])
             merged[k] += [x for x in v if x and x.lower() not in [y.lower() for y in merged[k]]]
-        t['roles'] = merged
+        t['roles'] = clean_roles(merged) or merged
         docs.append(t)
     labels = {k: lbl for k, lbl, _ in IPOI_ROLES}
     count = {}
