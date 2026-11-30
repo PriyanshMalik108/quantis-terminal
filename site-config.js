@@ -15,7 +15,16 @@
  * ─────────────────────────────────────────────────────────────────────────────
  */
 window.QX_SITE_CONFIG = {
-  firebase: null,
+  firebase: {
+    // Firebase project "quantis-terminal" (Google sign-in + Firestore, Spark plan). This web config is public by design;
+    // access is protected by Google sign-in and config/firestore.rules.
+    apiKey: "AIzaSyCV2Si9RKCXbPqkpPGOp4j4NgKzeTJaulc",
+    authDomain: "quantis-terminal.firebaseapp.com",
+    projectId: "quantis-terminal",
+    storageBucket: "quantis-terminal.firebasestorage.app",
+    messagingSenderId: "825971066870",
+    appId: "1:825971066870:web:bcf6657f8470e7d0b669d7"
+  },
   // Alerts with the browser closed (Telegram / email): the address of your deployed alerts server.
   // Set up once — see server/alerts-worker/README.md (Reference-Source-Code package). Example: "https://quantis-alerts.yourname.workers.dev"
   alertsServer: "",
