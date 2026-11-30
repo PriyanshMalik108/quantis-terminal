@@ -1252,6 +1252,80 @@ def sectors(h: Http) -> dict:
 
 
 # ─────────────────────────────── main ───────────────────────────────
+# ---------------------------------------------------------------- v5.8: money flows, shareholding, economic calendar
+def fii_dii(h: Http, out: str) -> dict:
+    """NSE's daily FII/FPI and DII cash-market activity, accumulated into a history (NSE shows one day at a time)."""
+    rows = h.nse('fiidiiTradeReact')
+    prev = read(out, 'flows/fii_dii.json') or {}
+    hist = {d['date']: d for d in prev.get('days', [])}
+    for r in (rows if isinstance(rows, list) else []):
+        cat = str(r.get('category', '')).upper(); d = pdate(r.get('date'))
+        if not d:
+            continue
+        who = 'fii' if 'FII' in cat or 'FPI' in cat else 'dii' if 'DII' in cat else None
+        if not who:
+            continue
+        e = hist.setdefault(d, {'date': d})
+        e[who] = {'buy': num(r.get('buyValue')), 'sell': num(r.get('sellValue')), 'net': num(r.get('netValue'))}
+    days = sorted(hist.values(), key=lambda x: x['date'])[-1500:]
+    write(out, 'flows/fii_dii.json', {'days': days, 'unit': 'INR crore', 'source': 'NSE (fiidiiTradeReact)'})
+    return {'days': len(days), 'latest': days[-1]['date'] if days else None}
+
+
+def shareholding(h: Http, out: str, budget_s: int = 240, per_run: int = 120) -> dict:
+    """Promoter / public shareholding by quarter for the largest Indian companies (NSE shareholding master)."""
+    t0 = time.time()
+    prev = read(out, 'holdings/index.json') or {}
+    seen = prev.get('symbols', {})
+    uni = []
+    try:
+        uni = [s.split(':')[-1] for s in tv_top_india(h, 500)]
+    except Exception as e:
+        print(f'[holdings] universe failed: {e}', file=sys.stderr)
+    if not uni:
+        uni = list(seen.keys())
+    order = sorted(uni, key=lambda s: seen.get(s, ''))   # oldest first
+    done = 0; failed = 0
+    for sym in order[:per_run]:
+        if time.time() - t0 > budget_s:
+            break
+        try:
+            j = h.nse('corporate-share-holdings-master?index=equities&symbol=' + quote(sym))
+            rows = []
+            for r in (j if isinstance(j, list) else []):
+                d = pdate(r.get('date'))
+                if not d:
+                    continue
+                rows.append({'date': d, 'promoter': num(r.get('pr_and_prgrp')), 'public': num(r.get('public_val')), 'employeeTrusts': num(r.get('employeeTrusts')),
+                             'xbrl': r.get('xbrl') or None, 'submitted': r.get('submissionDate') or r.get('broadcastDate')})
+            rows.sort(key=lambda x: x['date'])
+            if rows:
+                write(out, f'holdings/{sym}.json', {'symbol': sym, 'quarters': rows[-24:], 'source': 'NSE shareholding pattern'})
+                seen[sym] = ISO_NOW; done += 1
+            time.sleep(0.4)
+        except Exception as e:
+            failed += 1; print(f'[holdings] {sym}: {e}', file=sys.stderr)
+            if failed > 8 and not done:
+                raise RuntimeError('NSE refused the shareholding requests: ' + str(e)[:120])
+    write(out, 'holdings/index.json', {'symbols': seen})
+    return {'updated': done, 'failed': failed, 'covered': len(seen)}
+
+
+ECO_COUNTRIES = 'IN,US,EU,GB,CN,JP,DE,AU,CA'
+def eco_calendar(h: Http, out: str) -> dict:
+    """Economic calendar (central-bank decisions, inflation, GDP, jobs …) — previous week and the next three."""
+    start = (NOW - dt.timedelta(days=7)).strftime('%Y-%m-%dT00:00:00.000Z'); end = (NOW + dt.timedelta(days=21)).strftime('%Y-%m-%dT00:00:00.000Z')
+    url = f'https://economic-calendar.tradingview.com/events?from={start}&to={end}&countries={ECO_COUNTRIES}'
+    j = h.get(url, headers={'Origin': 'https://in.tradingview.com', 'Referer': 'https://in.tradingview.com/', 'Accept': 'application/json'})
+    ev = []
+    for e in (j.get('result') if isinstance(j, dict) else []) or []:
+        ev.append({'date': e.get('date'), 'country': e.get('country'), 'title': e.get('title'), 'indicator': e.get('indicator'), 'importance': e.get('importance'),
+                   'actual': e.get('actual'), 'forecast': e.get('forecast'), 'previous': e.get('previous'), 'unit': e.get('unit') or '', 'scale': e.get('scale') or '', 'period': e.get('period') or '', 'currency': e.get('currency')})
+    ev.sort(key=lambda x: x['date'] or '')
+    write(out, 'eco/calendar.json', {'events': ev, 'countries': ECO_COUNTRIES, 'source': 'TradingView economic calendar'})
+    return {'events': len(ev)}
+
+
 def run(out: str, jobs: list, h: Http) -> dict:
     os.makedirs(out, exist_ok=True)
     meta = read(out, 'meta.json') or {}
@@ -1337,13 +1411,19 @@ def run(out: str, jobs: list, h: Http) -> dict:
                 return {'skipped': 'fresh (monthly data, refreshed once a day)'}
             d = sectors(h); write(out, 'sectors/history.json', d); return {k: len(v) for k, v in d['sets'].items()}
         step('sectors', sect)
+    if 'flows' in jobs:
+        step('fii_dii', lambda: fii_dii(h, out))
+    if 'holdings' in jobs:
+        step('shareholding', lambda: shareholding(h, out))
+    if 'eco' in jobs:
+        step('eco_calendar', lambda: eco_calendar(h, out))
     write(out, 'meta.json', {'jobs': status, 'version': 1})
     return status
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[1])
-    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors,financials,listings')
+    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors,financials,listings,flows,holdings,eco')
     a = ap.parse_args(argv)
     st = run(a.out, [j.strip() for j in a.jobs.split(',') if j.strip()], Http())
     print(json.dumps(st, indent=1))

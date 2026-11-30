@@ -50,7 +50,7 @@ jobs:
           # optional: your Cloudflare data proxy address — a second route when NSE / BSE refuse GitHub's servers
           DATA_PROXY: ${{ vars.DATA_PROXY }}
         run: |
-          JOBS="ipo,options,docs,radar,corp,sectors,listings,financials"
+          JOBS="ipo,options,docs,radar,corp,sectors,listings,financials,flows,holdings,eco"
           if [ "${{ github.event.schedule }}" = "*/20 4-10 * * 1-5" ]; then JOBS="options"; fi
           python pipeline/quantis_data.py --out out --jobs "$JOBS"
 
