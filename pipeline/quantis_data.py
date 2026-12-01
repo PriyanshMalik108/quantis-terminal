@@ -1392,7 +1392,7 @@ def shareholding(h: Http, out: str, budget_s: int = 240, per_run: int = 120) -> 
     return {'updated': done, 'failed': failed, 'covered': len(seen)}
 
 
-SHP_PUBLIC_IND = re.compile(r'InExcess|NominalShareCapital|ResidentIndividual', re.I)
+SHP_PUBLIC_IND = re.compile(r'NominalShareCapital|InExcessOf|NonResidentIndians', re.I)
 def shp_holders(xml: str) -> list:
     """Named shareholders and their % holding from a SEBI shareholding-pattern XBRL file (NSE/BSE taxonomy in-bse-shp).
     Names sit in duration contexts D_<group>_ContextN; their % holding is in the instant context <group>_ContextN."""
@@ -1420,20 +1420,26 @@ def shp_holders(xml: str) -> list:
 
 
 def shp_kind(h: dict) -> str:
+    """Investor type from the SEBI shareholding-pattern table the name was filed under."""
     g = h['group']; c = (h.get('category') or '').lower()
+    # SEBI Table II (promoter and promoter group): "Indian / Foreign — individuals" and "any other" axes, promoter-linked trusts
+    if re.fullmatch(r'OthersIndianShareholders|OtherForeignShareholders', g) or 'promoter' in c or re.search(r'PromoterAndPromoterGroup', g): return 'Promoter group'
+    if re.fullmatch(r'IndividualsOrHUF|IndividualsOrHinduUndividedFamily|NonResidentIndividualsOrForeignIndividuals', g): return 'Promoter individual'
+    if re.search(r'CentralGovernment|StateGovernment|PresidentOfIndia', g): return 'Government'
     if re.search(r'MutualFund', g): return 'Mutual fund'
     if re.search(r'Insurance', g): return 'Insurance'
-    if re.search(r'ForeignPortfolio|ForeignInstitution|FPI', g): return 'Foreign investor'
-    if re.search(r'Bank|FinancialInstitution', g): return 'Bank / FI'
+    if re.search(r'ProvidentFund|PensionFund', g): return 'Pension fund'
+    if re.search(r'ForeignPortfolio|ForeignInstitution|ForeignDirectInvestment|ForeignCompanies|ForeignVentureCapital|SovereignWealth', g): return 'Foreign investor'
+    if re.search(r'Bank|FinancialInstitution|NBFC', g): return 'Bank / FI'
     if re.search(r'AlternativeInvestment', g): return 'AIF'
+    if re.search(r'Directors|KeyManagerial', g): return 'Director / KMP'
     if SHP_PUBLIC_IND.search(g): return 'Individual investor'
-    if re.search(r'HinduUndivided|IndividualsOrHUF|Individual', g): return 'Promoter individual'
-    # SEBI Table II (promoter and promoter group) lists entities under the "Indian / Foreign — any other" axes
-    if 'promoter' in c or re.fullmatch(r'OthersIndianShareholders|OtherForeignShareholders', g): return 'Promoter group'
-    return 'Corporate / other'
+    if re.search(r'BodiesCorporate', g): return 'Corporate'
+    return 'Other'
 
 
-def holders(h: Http, out: str, budget_s: int = 210, per_run: int = 80) -> dict:
+
+def holders(h: Http, out: str, budget_s: int = 210, per_run: int = 250) -> dict:
     """Major shareholders (1% or more) of the companies covered by the shareholding job, from the latest SHP XBRL,
     plus an investor index (who holds what) for the "Big investors" view."""
     t0 = time.time()
@@ -1466,8 +1472,15 @@ def holders(h: Http, out: str, budget_s: int = 210, per_run: int = 80) -> dict:
     inv = {}
     for sym in list(done_x.keys()):
         hj = read(out, f'holders/{sym}.json') or {}
+        changed = False
         for x in hj.get('holders', []):
-            if x.get('kind', '').startswith('Promoter'):
+            k = shp_kind(x)
+            if x.get('kind') != k:
+                x['kind'] = k; changed = True
+        if changed:
+            write(out, f'holders/{sym}.json', hj)
+        for x in hj.get('holders', []):
+            if x['kind'] in ('Promoter group', 'Promoter individual', 'Government', 'Director / KMP', 'Other'):
                 continue
             key = re.sub(r'[^a-z0-9]', '', x['name'].lower())
             e = inv.setdefault(key, {'name': x['name'], 'kind': x.get('kind'), 'holdings': []})
