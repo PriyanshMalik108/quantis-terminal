@@ -1504,6 +1504,20 @@ def results_job(h: Http, out: str, budget_s: int = 240, per_run: int = 60, per_c
             if failed > 8 and not done:
                 raise RuntimeError('NSE refused the results requests: ' + str(e)[:120])
     write(out, 'results/index.json', {'symbols': seen})
+    # probe the routes that carry filings made after NSE moved results to "integrated filing" (Feb 2025)
+    probe = {}
+    for path in ['corporates-financial-results?index=equities&symbol=TCS&period=Quarterly&from_date=01-01-2025&to_date=' + NOW.strftime('%d-%m-%Y'),
+                 'integrated-filing-results?index=equities&symbol=TCS&period_ended=all&type=Integrated%20Filing-%20Financials',
+                 'integrated-filing-results?index=equities&symbol=TCS',
+                 'corporates-financial-results-data?index=equities&symbol=TCS&period=Quarterly']:
+        try:
+            j = h.nse(path)
+            rows = j if isinstance(j, list) else (j.get('data') if isinstance(j, dict) else None) or []
+            probe[path] = {'n': len(rows), 'keys': list(rows[0].keys())[:40] if rows and isinstance(rows[0], dict) else str(j)[:300],
+                           'first': {k: str(v)[:120] for k, v in (rows[0].items() if rows and isinstance(rows[0], dict) else [])}}
+        except Exception as e:
+            probe[path] = {'error': str(e)[:200]}
+    write(out, 'debug/results_probe.json', probe)
     if sample is not None:
         write(out, 'debug/results_sample.json', {k: (str(v)[:200]) for k, v in sample.items()})
     return {'companies': done, 'files': files, 'failed': failed, 'covered': len(seen)}
