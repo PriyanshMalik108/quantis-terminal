@@ -1,7 +1,8 @@
 # Changelog
 ## 5.8.4 — 2026-12-01
-* Results as filed with NSE (Screener.in style): the company page reads each quarterly results filing (XBRL) — revenue, other income, expenses, interest, depreciation, profit before tax, tax, net profit, EPS, margins and year-on-year growth. Consolidated figures when filed. The history grows with every data run.
+* Results as filed with NSE (Screener.in style): the company page reads each quarterly results filing (XBRL) — revenue, other income, expenses, interest, depreciation, profit before tax, tax, net profit, EPS, margins and year-on-year growth. Consolidated figures when filed. Covers both NSE's older results filings and the integrated filings used since February 2025; the history grows with every data run.
 * Phones: the Markets tab bar now scrolls sideways, so F&O build-up and Big investors are reachable.
+* Test suite: a timing-dependent proxy test made deterministic.
 * Big investors: precise investor types (pension funds, government, directors and key staff are labelled; promoters, government and insiders are left out of the investor list).
 
 ## 5.8.3 — 2026-12-01

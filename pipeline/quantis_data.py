@@ -1458,7 +1458,11 @@ def results_job(h: Http, out: str, budget_s: int = 240, per_run: int = 60, per_c
         uni = [s.split(':')[-1] for s in tv_top_india(h, 500)]
     except Exception as e:
         print(f'[results] universe failed: {e}', file=sys.stderr); uni = list(seen.keys())
-    order = sorted(uni, key=lambda s: seen.get(s, ''))
+    def latest(sym):
+        q = (read(out, f'results/{sym}.json') or {}).get('quarters') or {}
+        return max((v.get('end') or '' for v in q.values()), default='')
+    cutoff = (NOW - dt.timedelta(days=200)).date().isoformat()
+    order = sorted(uni, key=lambda s: (latest(s) >= cutoff, seen.get(s, '')))   # companies missing recent quarters first
     done = failed = files = 0; sample = None
     for sym in order[:per_run]:
         if time.time() - t0 > budget_s:
@@ -1466,6 +1470,14 @@ def results_job(h: Http, out: str, budget_s: int = 240, per_run: int = 60, per_c
         try:
             lst = h.nse('corporates-financial-results?index=equities&symbol=' + quote(sym) + '&period=Quarterly')
             lst = lst if isinstance(lst, list) else (lst or {}).get('data', []) if isinstance(lst, dict) else []
+            # filings since Feb 2025 sit under NSE's "integrated filing (financials)"
+            try:
+                ig = h.nse('integrated-filing-results?index=equities&symbol=' + quote(sym) + '&period_ended=all&type=Integrated%20Filing-%20Financials')
+                ig = ig if isinstance(ig, list) else (ig or {}).get('data', []) if isinstance(ig, dict) else []
+                lst = [{'xbrl': r.get('xbrl'), 'consolidated': r.get('consolidated'), 'toDate': r.get('qe_Date'), 'filingDate': r.get('broadcast_Date')}
+                       for r in ig if isinstance(r, dict)] + list(lst)
+            except Exception as e:
+                print(f'[results] {sym} integrated: {e}', file=sys.stderr)
             if sample is None and lst:
                 sample = lst[0]
             cur = read(out, f'results/{sym}.json') or {'symbol': sym, 'quarters': {}}
@@ -1504,20 +1516,6 @@ def results_job(h: Http, out: str, budget_s: int = 240, per_run: int = 60, per_c
             if failed > 8 and not done:
                 raise RuntimeError('NSE refused the results requests: ' + str(e)[:120])
     write(out, 'results/index.json', {'symbols': seen})
-    # probe the routes that carry filings made after NSE moved results to "integrated filing" (Feb 2025)
-    probe = {}
-    for path in ['corporates-financial-results?index=equities&symbol=TCS&period=Quarterly&from_date=01-01-2025&to_date=' + NOW.strftime('%d-%m-%Y'),
-                 'integrated-filing-results?index=equities&symbol=TCS&period_ended=all&type=Integrated%20Filing-%20Financials',
-                 'integrated-filing-results?index=equities&symbol=TCS',
-                 'corporates-financial-results-data?index=equities&symbol=TCS&period=Quarterly']:
-        try:
-            j = h.nse(path)
-            rows = j if isinstance(j, list) else (j.get('data') if isinstance(j, dict) else None) or []
-            probe[path] = {'n': len(rows), 'keys': list(rows[0].keys())[:40] if rows and isinstance(rows[0], dict) else str(j)[:300],
-                           'first': {k: str(v)[:120] for k, v in (rows[0].items() if rows and isinstance(rows[0], dict) else [])}}
-        except Exception as e:
-            probe[path] = {'error': str(e)[:200]}
-    write(out, 'debug/results_probe.json', probe)
     if sample is not None:
         write(out, 'debug/results_sample.json', {k: (str(v)[:200]) for k, v in sample.items()})
     return {'companies': done, 'files': files, 'failed': failed, 'covered': len(seen)}
