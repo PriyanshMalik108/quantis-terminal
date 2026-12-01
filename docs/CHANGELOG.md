@@ -4,6 +4,7 @@
 * Alerts with the browser closed are live: the alerts server runs every 5 minutes on Cloudflare (free). New phone-push channel through the free ntfy app — no sign-up, no bot, works on Android and iPhone. Telegram and email remain available once set up.
 * Fixed: day change showed 0.00% for US shares after the market closed (the previous close was read as today's close).
 * Fixed: US insider (Form 4) filings failed through the data proxy because the page tried to set a User-Agent header.
+* Fixed: after an update the page could reload several times in a row (an old service worker from an earlier path was still registered); stray workers are now removed and the update reload happens once.
 * StockTwits card: clear message for non-US shares instead of a proxy error; cards no longer stay on "LOADING" after a failure.
 
 ## 5.8.2 — 2026-12-01
