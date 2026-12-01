@@ -931,8 +931,51 @@ def ipo_intermediaries(h: Http, out: str, live: list, filings: list, budget_s: i
     return {'issues': len(docs), 'with_roles': sum(1 for d in docs if d['roles']), 'from_documents': sum(1 for d in docs if d.get('docRoles'))}
 
 
+# Every announcement is sorted into one of these categories (first match wins) so the app can filter and analyse them.
+ANN_CATS = [
+    ('Results', r'financial results|\bresults\b.*quarter|outcome of board meeting.*result|audited|unaudited'),
+    ('Earnings call', r'transcript|con\.? ?call|conference call|earnings call|audio recording|video recording|webcast'),
+    ('Investor meet', r'analysts?.{0,30}meet|investor(s)? meet|institutional investor|investor conference|participating in|roadshow'),
+    ('Investor presentation', r'investor presentation|earnings presentation|analyst presentation|corporate presentation'),
+    ('Dividend', r'dividend'),
+    ('Buyback', r'buy ?back'),
+    ('Bonus / split', r'\bbonus\b|sub-?division|split of|stock split|consolidation of shares'),
+    ('Fund raising', r'qualified institutions placement|\bqip\b|preferential (issue|allotment)|rights issue|non-convertible debenture|\bncds?\b|commercial paper|allotment of|warrants|fund ?rais|esop|employee stock option'),
+    ('Credit rating', r'credit rating|\brating\b'),
+    ('Order / contract', r'order (win|received|bagged|inflow)|bags? order|receipt of order|award(ed|ing) of (contract|order)|letter of (award|intent)|work order|\bcontract\b|bagging'),
+    ('Acquisition / merger', r'acquisition|acquire|amalgamation|merger|demerger|scheme of arrangement|joint venture|stake|subsidiar(y|ies)|divest|slump sale|disinvest'),
+    ('Management change', r'appointment|resignation|cessation|re-?appointment|change in (directors?|management|kmp|key managerial)|chief (executive|financial)|\bceo\b|\bcfo\b|company secretary|auditor'),
+    ('Litigation / penalty', r'litigation|penalt|\bfine\b|show cause|\border\b.*(tribunal|court|sebi|nclt)|\bnclt\b|insolvency|tax demand|search|raid|fraud|default'),
+    ('Insider / SAST', r'regulation 7|reg\.? ?7|regulation 29|regulation 31|insider trading|takeover|\bsast\b|acquisition of shares|disclosure under'),
+    ('Pledge', r'pledge|encumbrance|encumbered'),
+    ('Annual report / AGM', r'annual report|annual general meeting|\bagm\b|notice of'),
+    ('Meeting / ballot', r'board meeting|postal ballot|extra-?ordinary general|\begm\b|e-?voting|scrutini[sz]er'),
+    ('Clarification', r'clarification|response to|news ?item|media report|price movement|spurt in volume'),
+    ('Press release', r'press release|media release|launch|update'),
+    ('Shareholding', r'shareholding pattern|share ?holding'),
+    ('Compliance', r'regulation 74|certificate|compliance|reconciliation|closure of trading window|trading window|loss of share|duplicate share'),
+]
+
+
+def ann_cat(text: str) -> str:
+    return next((c for c, rx in ANN_CATS if re.search(rx, text, re.I)), 'Other')
+
+
+def mdna_text(text: str, cap: int) -> str:
+    """the Management Discussion and Analysis section of an annual report, or the start of the report"""
+    hits = [m.start() for m in re.finditer(r'management.{0,3}s? discussion (and|&) analysis', text, re.I)]
+    # the first hit is usually the table of contents: take the first one followed by real prose
+    for st in hits:
+        chunk = text[st:st + cap]
+        if len(re.findall(r'[a-z]{4,}', chunk[:4000])) > 400:
+            return chunk
+    return text[:cap]
+
+
 def nse_docs(h: Http, out: str, symbols: Optional[list] = None, budget_s: int = 900) -> dict:
     t0 = time.time(); syms = symbols or nifty100(h); index = {}; done = 0
+    seen = (read(out, 'docs/nse/index.json') or {}).get('symbols') or {}
+    syms = sorted(syms, key=lambda x: (seen.get(x) or {}).get('at', ''))      # least recently refreshed first
     frm = (NOW - dt.timedelta(days=400)).strftime('%d-%m-%Y'); to = NOW.strftime('%d-%m-%Y')
     for sym in syms:
         if time.time() - t0 > budget_s: break
@@ -940,39 +983,52 @@ def nse_docs(h: Http, out: str, symbols: Optional[list] = None, budget_s: int = 
             j = h.nse(f'corporate-announcements?index=equities&symbol={quote(sym)}&from_date={frm}&to_date={to}')
         except Exception:
             continue
-        docs = []
+        docs = []; ann = []
         for o in arr(j):
-            text = f"{o.get('desc', '')} {o.get('attchmntText', '')}"
+            desc = str(o.get('desc') or '').strip(); body = str(o.get('attchmntText') or '').strip()
+            text = f"{desc} {body}"
             kind = next((k for k, rx in DOC_KINDS if re.search(rx, text, re.I)), None)
-            url = o.get('attchmntFile')
+            url = o.get('attchmntFile'); date = pdate(o.get('an_dt') or o.get('sort_date'))
+            ann.append({'cat': ann_cat(text), 'title': desc[:200], 'text': re.sub(r'\s+', ' ', body)[:700], 'date': date,
+                        'time': str(o.get('an_dt') or o.get('sort_date') or '')[-8:], 'url': url or None})
             if kind and url:
-                docs.append({'kind': kind, 'title': (o.get('attchmntText') or o.get('desc') or '').strip()[:240], 'date': pdate(o.get('an_dt') or o.get('sort_date')), 'url': url})
+                docs.append({'kind': kind, 'title': (body or desc).strip()[:240], 'date': date, 'url': url})
         docs.sort(key=lambda d: d['date'] or '', reverse=True)
+        ann.sort(key=lambda d: (d['date'] or '', d.get('time') or ''), reverse=True)
         rel = f'docs/nse/{sym}.json'; prev = read(out, rel) or {}
-        rec = {'symbol': sym, 'docs': docs[:40]}
-        # text of the latest earnings-call transcript and investor presentation, so the app can analyse them
-        # without downloading from NSE (NSE's file server does not answer web pages from other sites)
+        rec = {'symbol': sym, 'docs': docs[:40], 'ann': ann[:160]}
+        # text of the latest earnings-call transcript, investor presentation, results and annual report (MD&A), so the
+        # app can analyse them without downloading from NSE (NSE's file server does not answer web pages from other sites)
         texts = {t.get('url'): t for t in (prev.get('texts') or []) + ([prev['concall']] if prev.get('concall') else []) if t and t.get('text')}
         rec['texts'] = []
-        for kind, cap in (('concall', 200000), ('presentation', 60000)):
+        for kind, cap, pages in (('concall', 200000, 80), ('presentation', 60000, 80), ('results', 50000, 40), ('annual', 90000, 220)):
             d = next((x for x in docs if x['kind'] == kind and str(x['url']).lower().endswith('.pdf')), None)
             if not d:
                 continue
             if d['url'] in texts:
                 rec['texts'].append(texts[d['url']]); continue      # unchanged since the last run
+            if time.time() - t0 > budget_s:
+                continue
             try:
-                data = h.get(d['url'], headers={'Referer': 'https://www.nseindia.com/'}, as_='bytes', timeout=60)
-                if data[:4] == b'%PDF':
-                    rec['texts'].append({'url': d['url'], 'kind': kind, 'title': d['title'], 'date': d['date'], 'text': pdf_text(data)[:cap]})
+                data = h.get(d['url'], headers={'Referer': 'https://www.nseindia.com/'}, as_='bytes', timeout=90)
+                if data[:4] == b'%PDF' and len(data) < 60_000_000:
+                    raw = pdf_text(data, max_pages=pages)
+                    rec['texts'].append({'url': d['url'], 'kind': kind, 'title': d['title'], 'date': d['date'], 'text': (mdna_text(raw, cap) if kind == 'annual' else raw[:cap])})
             except Exception:
                 pass
         cc = next((t for t in rec['texts'] if t.get('kind', 'concall') == 'concall'), None)
         if cc:
             rec['concall'] = cc
-        write(out, rel, rec); index[sym] = {'n': len(rec['docs']), 'concall': bool(rec.get('concall')), 'latest': docs[0]['date'] if docs else None}
+        write(out, rel, rec)
+        cats = {}
+        for x in ann:
+            cats[x['cat']] = cats.get(x['cat'], 0) + 1
+        index[sym] = {'n': len(rec['docs']), 'ann': len(ann), 'concall': bool(rec.get('concall')), 'texts': [t['kind'] for t in rec['texts']], 'latest': ann[0]['date'] if ann else None, 'at': ISO_NOW}
         done += 1
-    write(out, 'docs/nse/index.json', {'symbols': index})
-    return {'companies': done}
+    old = (read(out, 'docs/nse/index.json') or {}).get('symbols') or {}
+    old.update(index)
+    write(out, 'docs/nse/index.json', {'symbols': old})
+    return {'companies': done, 'covered': len(old)}
 
 
 # ─────────────────────────────── NSE option chains ───────────────────────────────
@@ -1035,8 +1091,28 @@ def dmy(d: dt.datetime) -> str:
     return d.strftime('%d-%m-%Y')
 
 
+RAW = {}   # last raw answer per source, written to debug/ when parsing finds nothing (to adapt to format changes)
+
+
+def _sample(x, n=3):
+    if isinstance(x, list):
+        return [_sample(v, n) for v in x[:n]]
+    if isinstance(x, dict):
+        return {k: _sample(v, n) for k, v in list(x.items())[:60]}
+    return x if not isinstance(x, str) else x[:300]
+
+
 def nse_insider(h: Http, days: int = 30) -> list:
-    j = h.nse(f'corporates-pit?index=equities&from_date={dmy(NOW - dt.timedelta(days=days))}&to_date={dmy(NOW)}')
+    j = None
+    for path in (f'corporates-pit?index=equities&from_date={dmy(NOW - dt.timedelta(days=days))}&to_date={dmy(NOW)}',
+                 f'corporates-pit?index=equities&from_date={dmy(NOW - dt.timedelta(days=7))}&to_date={dmy(NOW)}', 'corporates-pit?index=equities'):
+        try:
+            j = h.nse(path)
+        except Exception as e:
+            RAW['pit_err_' + path[-30:]] = str(e)[:300]; continue
+        RAW['pit'] = _sample(j)
+        if arr(j):
+            break
     out = []
     for o in arr(j):
         sym = pick(o, r'^symbol$')
@@ -1073,7 +1149,15 @@ def nse_deals(h: Http) -> dict:
 
 
 def nse_pledge(h: Http, prev: Optional[dict]) -> list:
-    j = h.nse('corporate-pledgedata?index=equities')
+    j = None
+    for path in ('corporate-pledgedata?index=equities', f'corporate-pledgedata?index=equities&from_date={dmy(NOW - dt.timedelta(days=90))}&to_date={dmy(NOW)}'):
+        try:
+            j = h.nse(path)
+        except Exception as e:
+            RAW['pledge_err'] = str(e)[:300]; continue
+        RAW['pledge'] = _sample(j)
+        if arr(j):
+            break
     old = {r.get('sym'): r for r in (prev or {}).get('rows') or []}
     out = []
     for o in arr(j):
@@ -1158,13 +1242,13 @@ def sec_form4(h: Http, limit: int = 150) -> list:
 
 # ─────────────────────────────── Corporate actions (v5.7) ───────────────────────────────
 def nse_corp(h: Http, days: int = 120) -> dict:
-    a = h.nse(f'corporates-corporateActions?index=equities&from_date={dmy(NOW - dt.timedelta(days=7))}&to_date={dmy(NOW + dt.timedelta(days=days))}')
+    a = h.nse(f'corporates-corporateActions?index=equities&from_date={dmy(NOW - dt.timedelta(days=400))}&to_date={dmy(NOW + dt.timedelta(days=days))}')
     actions = [{'sym': pick(o, r'^symbol$'), 'name': pick(o, r'^comp$|company'), 'purpose': pick(o, r'^subject$|purpose'),
                 'exDate': pdate(pick(o, r'exDate|ex_date')), 'recDate': pdate(pick(o, r'recDate|record'))} for o in arr(a)]
     actions = [x for x in actions if x['sym'] and x['purpose']]
     meetings = []
     try:
-        b = h.nse(f'corporate-board-meetings?index=equities&from_date={dmy(NOW)}&to_date={dmy(NOW + dt.timedelta(days=60))}')
+        b = h.nse(f'corporate-board-meetings?index=equities&from_date={dmy(NOW - dt.timedelta(days=30))}&to_date={dmy(NOW + dt.timedelta(days=60))}')
         meetings = [{'sym': pick(o, r'bm_symbol|^symbol$'), 'name': pick(o, r'sm_name|company'), 'purpose': pick(o, r'bm_purpose|purpose'),
                      'date': pdate(pick(o, r'bm_date|meetingDate|^date$'))} for o in arr(b)]
         meetings = [x for x in meetings if x['sym'] and x['date']]
@@ -1175,6 +1259,44 @@ def nse_corp(h: Http, days: int = 120) -> dict:
     return {'actions': actions, 'meetings': meetings}
 
 
+def us_corp(h: Http, back: int = 7, ahead: int = 35) -> dict:
+    """US dividends (ex-dates from a week ago to five weeks ahead) and stock splits, from Nasdaq's public calendars."""
+    hdr = {'Accept': 'application/json, text/plain, */*', 'Origin': 'https://www.nasdaq.com', 'Referer': 'https://www.nasdaq.com/'}
+    divs, errs = [], 0
+    for i in range(-back, ahead + 1):
+        d = (NOW + dt.timedelta(days=i))
+        if d.weekday() >= 5:
+            continue
+        try:
+            j = h.get('https://api.nasdaq.com/api/calendar/dividends?date=' + d.strftime('%Y-%m-%d'), headers=hdr, tries=2, timeout=20)
+            rows = (((j or {}).get('data') or {}).get('calendar') or {}).get('rows') or []
+            for o in rows:
+                if not o.get('symbol'):
+                    continue
+                divs.append({'sym': o.get('symbol'), 'name': o.get('companyName'), 'exDate': pdate(o.get('dividend_Ex_Date')) or d.strftime('%Y-%m-%d'),
+                             'payDate': pdate(o.get('payment_Date')), 'recDate': pdate(o.get('record_Date')), 'amount': num(o.get('dividend_Rate')),
+                             'annual': num(o.get('indicated_Annual_Dividend')), 'announced': pdate(o.get('announcement_Date'))})
+            time.sleep(0.25)
+        except Exception as e:
+            errs += 1
+            if errs > 6 and not divs:
+                raise RuntimeError('Nasdaq dividend calendar unavailable: ' + str(e)[:120])
+    splits = []
+    try:
+        j = h.get('https://api.nasdaq.com/api/calendar/splits', headers=hdr, tries=2, timeout=20)
+        rows = ((j or {}).get('data') or {}).get('rows') or []
+        for o in rows:
+            if o.get('symbol'):
+                splits.append({'sym': o.get('symbol'), 'name': o.get('name'), 'ratio': o.get('ratio'), 'exDate': pdate(o.get('executionDate')),
+                               'payDate': pdate(o.get('payableDate')), 'announced': pdate(o.get('announcedDate'))})
+    except Exception as e:
+        print(f'[corp_us] splits: {e}', file=sys.stderr)
+    if not divs and not splits:
+        raise RuntimeError('Nasdaq returned no corporate actions')
+    divs.sort(key=lambda x: x['exDate'] or '')
+    return {'dividends': divs, 'splits': splits, 'source': 'Nasdaq'}
+
+
 def ymd8(v) -> Optional[str]:
     """'20231025' → '2023-10-25'"""
     m = re.match(r'^(\d{4})(\d{2})(\d{2})$', str(v or '').strip())
@@ -1183,7 +1305,7 @@ def ymd8(v) -> Optional[str]:
 
 def bse_corp(h: Http, days: int = 120) -> dict:
     """BSE corporate actions and results calendar — the second source when NSE refuses the request."""
-    f, t = (NOW - dt.timedelta(days=7)).strftime('%Y%m%d'), (NOW + dt.timedelta(days=days)).strftime('%Y%m%d')
+    f, t = (NOW - dt.timedelta(days=400)).strftime('%Y%m%d'), (NOW + dt.timedelta(days=days)).strftime('%Y%m%d')
     a = h.bse('DefaultData/w', {'Fdate': f, 'TDate': t, 'ddlcategorys': 'E', 'ddlindustrys': '', 'segment': '0', 'strSearch': 'D', 'Purposecode': '', 'scripcode': ''})
     actions = [{'sym': pick(o, r'^short_name$'), 'name': pick(o, r'long_name'), 'purpose': pick(o, r'^Purpose$'),
                 'exDate': ymd8(pick(o, r'^exdate$')) or pdate(pick(o, r'^Ex_date$')),
@@ -1548,6 +1670,32 @@ def shp_holders(xml: str) -> list:
     return out
 
 
+def shp_summary(xml: str) -> dict:
+    """Category totals of a shareholding-pattern XBRL: % of shares, number of shareholders and % pledged / encumbered,
+    for every context that is not a single named shareholder (Table I summary and the category sub-totals)."""
+    def grab(el_rx):
+        res = {}
+        for m in re.finditer(r'<in-bse-shp:(' + el_rx + r')[^>]*contextRef="([^"]+)"[^>]*>([^<]+)<', xml):
+            ctx = m.group(2)
+            if re.search(r'_Context\w*\d+$', ctx) or ctx.startswith('D_'):
+                continue
+            try:
+                v = float(m.group(3))
+            except ValueError:
+                continue
+            res.setdefault(ctx, {})[m.group(1)] = v
+        return res
+    pct = {k: v.get('ShareholdingAsAPercentageOfTotalNumberOfShares') for k, v in grab(r'ShareholdingAsAPercentageOfTotalNumberOfShares').items()}
+    pct = {k: round(v * 100 if v is not None and v <= 1 else v, 2) for k, v in pct.items() if v is not None}
+    cnt = {k: next(iter(v.values())) for k, v in grab(r'NumberOfShareholders').items()}
+    pl = {}
+    for k, v in grab(r'[A-Za-z]*(?:Pledged|Encumbered)[A-Za-z]*').items():
+        for el, x in v.items():
+            if re.search(r'Percentage|AsAPercentage', el):
+                pl[k] = round(x * 100 if x <= 1 else x, 2)
+    return {'pct': pct, 'count': cnt, 'pledgePct': pl}
+
+
 def shp_kind(h: dict) -> str:
     """Investor type from the SEBI shareholding-pattern table the name was filed under."""
     g = h['group']; c = (h.get('category') or '').lower()
@@ -1579,7 +1727,7 @@ def holders(h: Http, out: str, budget_s: int = 210, per_run: int = 250) -> dict:
     for sym in syms:
         hj = read(out, f'holdings/{sym}.json') or {}
         q = [r for r in hj.get('quarters', []) if r.get('xbrl')]
-        if q and done_x.get(sym) != q[-1]['xbrl']:
+        if q and (done_x.get(sym) != q[-1]['xbrl'] or 'summary' not in (read(out, f'holders/{sym}.json') or {})):
             todo.append((sym, q[-1]))
     done = failed = 0
     for sym, q in todo[:per_run]:
@@ -1591,7 +1739,11 @@ def holders(h: Http, out: str, budget_s: int = 210, per_run: int = 250) -> dict:
             for x in hs:
                 x['kind'] = shp_kind(x)
             hs.sort(key=lambda x: -x['pct'])
-            write(out, f'holders/{sym}.json', {'symbol': sym, 'date': q['date'], 'holders': hs[:60], 'source': 'SEBI shareholding pattern (XBRL), holders of 1% or more'})
+            try:
+                summ = shp_summary(xml)
+            except Exception as e:
+                summ = {'error': str(e)[:120]}
+            write(out, f'holders/{sym}.json', {'symbol': sym, 'date': q['date'], 'holders': hs[:60], 'summary': summ, 'source': 'SEBI shareholding pattern (XBRL), holders of 1% or more'})
             done_x[sym] = q['xbrl']; done += 1
         except Exception as e:
             failed += 1; print(f'[holders] {sym}: {e}', file=sys.stderr)
@@ -1704,6 +1856,8 @@ def run(out: str, jobs: list, h: Http) -> dict:
             merged.sort(key=lambda t: t.get('date') or '', reverse=True)
             write(out, 'insider/us.json', {'trades': merged[:1500]}); return {'trades': len(merged), 'new': len(rows)}
         step('insider_nse', insider_in); step('deals_nse', deals_in); step('pledge_nse', pledge_in); step('insider_us', form4)
+        if RAW:
+            write(out, 'debug/radar_probe.json', RAW)
     if 'corp' in jobs:
         def corp():
             try:
@@ -1713,6 +1867,9 @@ def run(out: str, jobs: list, h: Http) -> dict:
                 d = bse_corp(h)
             write(out, 'corp/nse.json', d); return {'actions': len(d['actions']), 'meetings': len(d['meetings']), 'source': d['source']}
         step('corp_nse', corp)
+        def corp_us():
+            d = us_corp(h); write(out, 'corp/us.json', d); return {'dividends': len(d['dividends']), 'splits': len(d['splits'])}
+        step('corp_us', corp_us)
     if 'listings' in jobs:
         def lst():
             prev = read(out, 'listings/nse.json') or {}
