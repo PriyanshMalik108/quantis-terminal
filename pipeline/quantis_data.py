@@ -1023,7 +1023,7 @@ def nse_docs(h: Http, out: str, symbols: Optional[list] = None, budget_s: int = 
         cats = {}
         for x in ann:
             cats[x['cat']] = cats.get(x['cat'], 0) + 1
-        index[sym] = {'n': len(rec['docs']), 'ann': len(ann), 'concall': bool(rec.get('concall')), 'texts': [t['kind'] for t in rec['texts']], 'latest': ann[0]['date'] if ann else None, 'at': ISO_NOW}
+        index[sym] = {'n': len(rec['docs']), 'ann': len(ann), 'concall': bool(rec.get('concall')), 'texts': [t.get('kind', 'concall') for t in rec['texts']], 'latest': ann[0]['date'] if ann else None, 'at': ISO_NOW}
         done += 1
     old = (read(out, 'docs/nse/index.json') or {}).get('symbols') or {}
     old.update(index)
@@ -1148,7 +1148,11 @@ def nse_deals(h: Http) -> dict:
     return {'bulk': bulk, 'block': block}
 
 
-def nse_pledge(h: Http, prev: Optional[dict]) -> list:
+def _nkey(n: str) -> str:
+    return re.sub(r'\b(limited|ltd|the|and|&)\b|[^a-z0-9]', '', str(n).lower())
+
+
+def nse_pledge(h: Http, prev: Optional[dict], names: Optional[dict] = None) -> list:
     j = None
     for path in ('corporate-pledgedata?index=equities', f'corporate-pledgedata?index=equities&from_date={dmy(NOW - dt.timedelta(days=90))}&to_date={dmy(NOW)}'):
         try:
@@ -1162,13 +1166,15 @@ def nse_pledge(h: Http, prev: Optional[dict]) -> list:
     out = []
     for o in arr(j):
         sym = pick(o, r'^symbol$')
-        pct = num(pick(o, r'percSharesPledged|per.*pledg|pledg.*per|pledgedPercent'))
+        if not sym and names:
+            sym = names.get(_nkey(pick(o, r'comName|companyName|^name$') or ''))
+        pct = num(pick(o, r'^percSharesPledged$|per.*pledg|pledg.*per|pledgedPercent'))
         if not sym or pct is None:
             continue
         o2 = old.get(sym) or {}
         date = pdate(pick(o, r'broadcastDt|disclosureDate|^date$|asOnDate'))
         prev_pct = o2.get('pledgedPct') if o2.get('date') != date else o2.get('prevPledgedPct')
-        out.append({'sym': sym, 'name': pick(o, r'comName|companyName|^name$'), 'promoterPct': num(pick(o, r'totPromoterHolding|per.*promoter.*hold|promoterHolding|percPromoterHolding')),
+        out.append({'sym': sym, 'name': pick(o, r'comName|companyName|^name$'), 'promoterPct': num(pick(o, r'^percPromoterHolding$|per.*promoter.*hold')),
                     'pledgedPct': pct, 'prevPledgedPct': prev_pct, 'date': date})
     if not out:
         raise RuntimeError('NSE returned no pledge data')
@@ -1842,7 +1848,8 @@ def run(out: str, jobs: list, h: Http) -> dict:
         def deals_in():
             d = nse_deals(h); write(out, 'deals/nse.json', d); return {'bulk': len(d['bulk']), 'block': len(d['block'])}
         def pledge_in():
-            rows = nse_pledge(h, read(out, 'pledge/nse.json')); write(out, 'pledge/nse.json', {'rows': rows}); return {'rows': len(rows)}
+            names = {_nkey(r.get('name') or ''): r.get('sym') for r in (read(out, 'listings/nse.json') or {}).get('rows') or [] if r.get('sym')}
+            rows = nse_pledge(h, read(out, 'pledge/nse.json'), names); write(out, 'pledge/nse.json', {'rows': rows}); return {'rows': len(rows)}
         def form4():
             rows = sec_form4(h)
             # keep a rolling 45-day history: the SEC feed only shows the latest few hundred filings
