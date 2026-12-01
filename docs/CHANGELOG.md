@@ -1,4 +1,9 @@
 # Changelog
+## 5.8.4 — 2026-12-01
+* Results as filed with NSE (Screener.in style): the company page reads each quarterly results filing (XBRL) — revenue, other income, expenses, interest, depreciation, profit before tax, tax, net profit, EPS, margins and year-on-year growth. Consolidated figures when filed. The history grows with every data run.
+* Phones: the Markets tab bar now scrolls sideways, so F&O build-up and Big investors are reachable.
+* Big investors: precise investor types (pension funds, government, directors and key staff are labelled; promoters, government and insiders are left out of the investor list).
+
 ## 5.8.3 — 2026-12-01
 * Big investors (Trendlyne "superstar portfolios" style), Markets → Big investors: every named shareholder of 1% or more in the largest NSE companies, from the SEBI shareholding-pattern filings — individuals, mutual funds, foreign investors, insurers — with all the companies each one holds. The company page shows its major shareholders.
 * Alerts with the browser closed are live: the alerts server runs every 5 minutes on Cloudflare (free). New phone-push channel through the free ntfy app — no sign-up, no bot, works on Android and iPhone. Telegram and email remain available once set up.

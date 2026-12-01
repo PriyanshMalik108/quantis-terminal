@@ -1392,6 +1392,123 @@ def shareholding(h: Http, out: str, budget_s: int = 240, per_run: int = 120) -> 
     return {'updated': done, 'failed': failed, 'covered': len(seen)}
 
 
+# ---------------- financial results from exchange XBRL (Screener-grade history) ----------------
+RES_ITEMS = [   # (key, regexes on the XBRL element's local name, first match wins)
+    ('revenue', [r'^RevenueFromOperations$', r'^RevenueFromOperationsNet$', r'^TotalRevenueFromOperations$', r'^InterestEarned$']),
+    ('otherIncome', [r'^OtherIncome$']),
+    ('totalIncome', [r'^Income$', r'^TotalIncome$']),
+    ('expenses', [r'^Expenses$', r'^TotalExpenses$']),
+    ('materials', [r'^CostOfMaterialsConsumed$']),
+    ('employee', [r'^EmployeeBenefitExpense$']),
+    ('finance', [r'^FinanceCosts$', r'^InterestExpended$']),
+    ('depreciation', [r'^DepreciationDepletionAndAmortisationExpense$', r'^DepreciationAndAmortisationExpense$']),
+    ('pbt', [r'^ProfitBeforeTax$', r'^ProfitLossBeforeTax$']),
+    ('tax', [r'^TaxExpense$', r'^TotalTaxExpense$']),
+    ('netProfit', [r'^ProfitLossForPeriod$', r'^ProfitLossForThePeriod$', r'^ProfitLossForPeriodFromContinuingOperations$']),
+    ('netProfitOwners', [r'^ProfitOrLossAttributableToOwnersOfParent$', r'^ProfitLossAttributableToOwnersOfParent$']),
+    ('eps', [r'^BasicEarningsLossPerShareFromContinuingOperations$', r'^BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations$', r'^BasicEarningsPerShare$']),
+    ('epsDiluted', [r'^DilutedEarningsLossPerShareFromContinuingOperations$', r'^DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations$']),
+    ('equity', [r'^PaidUpValueOfEquityShareCapital$']),
+]
+
+def results_xbrl(xml: str) -> dict:
+    """Headline P&L of one results filing. Picks the plain (no dimension) duration context that ends last and is
+    shortest — the reporting quarter (or year for annual filings) — whatever the context ids are called."""
+    ctx = {}
+    for m in re.finditer(r'<(?:xbrli:)?context[^>]*\bid="([^"]+)"[^>]*>(.*?)</(?:xbrli:)?context>', xml, re.S):
+        body = m.group(2)
+        if re.search(r'Member|typedMember|explicitMember', body):
+            continue
+        a = re.search(r'startDate>([0-9-]{10})<', body); b = re.search(r'endDate>([0-9-]{10})<', body)
+        if a and b:
+            ctx[m.group(1)] = (a.group(1), b.group(1))
+    if not ctx:
+        return {}
+    end = max(v[1] for v in ctx.values())
+    cands = [(k, v) for k, v in ctx.items() if v[1] == end]
+    cid, (start, _) = max(cands, key=lambda kv: kv[1][0])            # latest start = shortest period ending on `end`
+    vals = {}
+    for m in re.finditer(r'<([A-Za-z0-9_-]+):([A-Za-z0-9_]+)\b[^>]*contextRef="' + re.escape(cid) + r'"[^>]*>([^<]*)<', xml):
+        local, v = m.group(2), m.group(3).strip()
+        try:
+            vals.setdefault(local, float(v))
+        except ValueError:
+            vals.setdefault(local, v)
+    out = {'start': start, 'end': end}
+    for key, pats in RES_ITEMS:
+        for pat in pats:
+            hit = next((vals[k] for k in vals if re.match(pat, k) and isinstance(vals[k], float)), None)
+            if hit is not None:
+                out[key] = hit; break
+    for k in vals:
+        if re.search(r'NatureOfReport|ConsolidatedOrStandalone|WhetherResultsAreAuditedOrUnaudited', k) and isinstance(vals[k], str):
+            out[re.sub(r'^Whether', '', k)[:40]] = vals[k][:30]
+    days = (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days
+    out['months'] = round(days / 30.4)
+    return out
+
+
+def results_job(h: Http, out: str, budget_s: int = 240, per_run: int = 60, per_company: int = 6) -> dict:
+    """Quarterly results line items from the XBRL filed with NSE (consolidated preferred), building a long history:
+    each run adds the newest filings and walks further back for the largest companies."""
+    t0 = time.time()
+    idx = read(out, 'results/index.json') or {}
+    seen = idx.get('symbols', {})
+    try:
+        uni = [s.split(':')[-1] for s in tv_top_india(h, 500)]
+    except Exception as e:
+        print(f'[results] universe failed: {e}', file=sys.stderr); uni = list(seen.keys())
+    order = sorted(uni, key=lambda s: seen.get(s, ''))
+    done = failed = files = 0; sample = None
+    for sym in order[:per_run]:
+        if time.time() - t0 > budget_s:
+            break
+        try:
+            lst = h.nse('corporates-financial-results?index=equities&symbol=' + quote(sym) + '&period=Quarterly')
+            lst = lst if isinstance(lst, list) else (lst or {}).get('data', []) if isinstance(lst, dict) else []
+            if sample is None and lst:
+                sample = lst[0]
+            cur = read(out, f'results/{sym}.json') or {'symbol': sym, 'quarters': {}}
+            have = {q.get('xbrl') for q in cur['quarters'].values()}
+            todo = []
+            for r in lst:
+                x = r.get('xbrl') or ''
+                if not x.lower().endswith('.xml') or x in have:
+                    continue
+                cv = str(r.get('consolidated') or r.get('cons') or r.get('relatingTo') or '').lower()
+                cons = 'consol' in cv and 'non' not in cv and 'standalone' not in cv
+                todo.append((cons, r))
+            todo.sort(key=lambda t: (not t[0], '' if not pdate(t[1].get('toDate')) else ''.join(chr(255 - ord(c)) for c in pdate(t[1].get('toDate')))))   # consolidated first, newest first
+            n = 0
+            for cons, r in todo:
+                if n >= per_company or time.time() - t0 > budget_s:
+                    break
+                try:
+                    q = results_xbrl(h.get(r['xbrl'], as_='text', tries=2, timeout=45)); files += 1; n += 1
+                except Exception as e:
+                    print(f'[results] {sym} xbrl: {e}', file=sys.stderr); continue
+                if not q.get('end'):
+                    continue
+                nat = next((str(v).lower() for k, v in q.items() if k.startswith('NatureOfReport')), '')
+                if nat:
+                    cons = 'consol' in nat and 'non' not in nat and 'standalone' not in nat
+                q['consolidated'] = cons; q['xbrl'] = r['xbrl']; q['filed'] = r.get('filingDate') or r.get('broadcastDate')
+                key = q['end'] + ('C' if cons else 'S')
+                cur['quarters'][key] = q
+            cur['updated'] = ISO_NOW
+            write(out, f'results/{sym}.json', cur)
+            seen[sym] = ISO_NOW; done += 1
+            time.sleep(0.3)
+        except Exception as e:
+            failed += 1; print(f'[results] {sym}: {e}', file=sys.stderr)
+            if failed > 8 and not done:
+                raise RuntimeError('NSE refused the results requests: ' + str(e)[:120])
+    write(out, 'results/index.json', {'symbols': seen})
+    if sample is not None:
+        write(out, 'debug/results_sample.json', {k: (str(v)[:200]) for k, v in sample.items()})
+    return {'companies': done, 'files': files, 'failed': failed, 'covered': len(seen)}
+
+
 SHP_PUBLIC_IND = re.compile(r'NominalShareCapital|InExcessOf|NonResidentIndians', re.I)
 def shp_holders(xml: str) -> list:
     """Named shareholders and their % holding from a SEBI shareholding-pattern XBRL file (NSE/BSE taxonomy in-bse-shp).
@@ -1607,6 +1724,8 @@ def run(out: str, jobs: list, h: Http) -> dict:
     if 'holdings' in jobs:
         step('shareholding', lambda: shareholding(h, out))
         step('holders', lambda: holders(h, out))
+    if 'results' in jobs:
+        step('results', lambda: results_job(h, out))
     if 'eco' in jobs:
         step('eco_calendar', lambda: eco_calendar(h, out))
     if 'fno' in jobs:
@@ -1617,7 +1736,7 @@ def run(out: str, jobs: list, h: Http) -> dict:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[1])
-    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors,financials,listings,flows,holdings,eco,fno')
+    ap.add_argument('--out', default='out'); ap.add_argument('--jobs', default='ipo,options,docs,radar,corp,sectors,financials,listings,flows,holdings,eco,fno,results')
     a = ap.parse_args(argv)
     st = run(a.out, [j.strip() for j in a.jobs.split(',') if j.strip()], Http())
     print(json.dumps(st, indent=1))
