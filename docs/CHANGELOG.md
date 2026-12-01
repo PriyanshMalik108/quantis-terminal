@@ -1,4 +1,11 @@
 # Changelog
+## 5.8.3 — 2026-12-01
+* Big investors (Trendlyne "superstar portfolios" style), Markets → Big investors: every named shareholder of 1% or more in the largest NSE companies, from the SEBI shareholding-pattern filings — individuals, mutual funds, foreign investors, insurers — with all the companies each one holds. The company page shows its major shareholders.
+* Alerts with the browser closed are live: the alerts server runs every 5 minutes on Cloudflare (free). New phone-push channel through the free ntfy app — no sign-up, no bot, works on Android and iPhone. Telegram and email remain available once set up.
+* Fixed: day change showed 0.00% for US shares after the market closed (the previous close was read as today's close).
+* Fixed: US insider (Form 4) filings failed through the data proxy because the page tried to set a User-Agent header.
+* StockTwits card: clear message for non-US shares instead of a proxy error; cards no longer stay on "LOADING" after a failure.
+
 ## 5.8.2 — 2026-12-01
 * Google sign-in is switched on (Firebase project "quantis-terminal", Mumbai database, security rules published): one tap signs in and keeps watchlists, portfolio, alerts, screens and settings on every device.
 * F&O build-up (StockEdge / Sensibull style), Markets → F&O build-up: long build-up, short build-up, short covering and long unwinding for every F&O stock and index, with put-call ratio, max pain and call / put walls, from NSE's daily derivatives bhavcopy. The company page shows the same line for F&O stocks.

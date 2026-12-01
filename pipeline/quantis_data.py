@@ -1392,6 +1392,93 @@ def shareholding(h: Http, out: str, budget_s: int = 240, per_run: int = 120) -> 
     return {'updated': done, 'failed': failed, 'covered': len(seen)}
 
 
+SHP_PUBLIC_IND = re.compile(r'InExcess|NominalShareCapital|ResidentIndividual', re.I)
+def shp_holders(xml: str) -> list:
+    """Named shareholders and their % holding from a SEBI shareholding-pattern XBRL file (NSE/BSE taxonomy in-bse-shp).
+    Names sit in duration contexts D_<group>_ContextN; their % holding is in the instant context <group>_ContextN."""
+    pct = {}
+    for m in re.finditer(r'<in-bse-shp:ShareholdingAsAPercentageOfTotalNumberOfShares[^>]*contextRef="([^"]+)"[^>]*>([^<]+)<', xml):
+        try:
+            pct[m.group(1)] = float(m.group(2))
+        except ValueError:
+            pass
+    cat = {}
+    for m in re.finditer(r'<in-bse-shp:(CategoryOf[A-Za-z]*|Category)[^>]*contextRef="([^"]+)"[^>]*>([^<]*)<', xml):
+        cat[m.group(2)] = html.unescape(m.group(3)).strip()
+    out = []
+    for m in re.finditer(r'<in-bse-shp:NameOfTheShareholder[^>]*contextRef="([^"]+)"[^>]*>([^<]+)<', xml):
+        c = m.group(1); k = c[2:] if c.startswith('D_') else c
+        v = pct.get(k)
+        if v is None:
+            continue
+        group = re.sub(r'_Context\w+$', '', k)
+        name = re.sub(r'\s+', ' ', html.unescape(m.group(2))).strip()
+        if not name or name.lower() in ('na', 'nil', '-'):
+            continue
+        out.append({'name': name, 'pct': round(v * 100 if v <= 1 else v, 2), 'group': group, 'category': cat.get(c) or cat.get(k) or ''})
+    return out
+
+
+def shp_kind(h: dict) -> str:
+    g = h['group']; c = (h.get('category') or '').lower()
+    if re.search(r'MutualFund', g): return 'Mutual fund'
+    if re.search(r'Insurance', g): return 'Insurance'
+    if re.search(r'ForeignPortfolio|ForeignInstitution|FPI', g): return 'Foreign investor'
+    if re.search(r'Bank|FinancialInstitution', g): return 'Bank / FI'
+    if re.search(r'AlternativeInvestment', g): return 'AIF'
+    if SHP_PUBLIC_IND.search(g): return 'Individual investor'
+    if re.search(r'HinduUndivided|IndividualsOrHUF|Individual', g): return 'Promoter individual'
+    # SEBI Table II (promoter and promoter group) lists entities under the "Indian / Foreign — any other" axes
+    if 'promoter' in c or re.fullmatch(r'OthersIndianShareholders|OtherForeignShareholders', g): return 'Promoter group'
+    return 'Corporate / other'
+
+
+def holders(h: Http, out: str, budget_s: int = 210, per_run: int = 80) -> dict:
+    """Major shareholders (1% or more) of the companies covered by the shareholding job, from the latest SHP XBRL,
+    plus an investor index (who holds what) for the "Big investors" view."""
+    t0 = time.time()
+    idx = read(out, 'holders/index.json') or {}
+    done_x = idx.get('xbrl', {})
+    syms = sorted((read(out, 'holdings/index.json') or {}).get('symbols', {}).keys())
+    todo = []
+    for sym in syms:
+        hj = read(out, f'holdings/{sym}.json') or {}
+        q = [r for r in hj.get('quarters', []) if r.get('xbrl')]
+        if q and done_x.get(sym) != q[-1]['xbrl']:
+            todo.append((sym, q[-1]))
+    done = failed = 0
+    for sym, q in todo[:per_run]:
+        if time.time() - t0 > budget_s:
+            break
+        try:
+            xml = h.get(q['xbrl'], as_='text', tries=2, timeout=60)
+            hs = [x for x in shp_holders(xml) if x['pct'] >= 1]
+            for x in hs:
+                x['kind'] = shp_kind(x)
+            hs.sort(key=lambda x: -x['pct'])
+            write(out, f'holders/{sym}.json', {'symbol': sym, 'date': q['date'], 'holders': hs[:60], 'source': 'SEBI shareholding pattern (XBRL), holders of 1% or more'})
+            done_x[sym] = q['xbrl']; done += 1
+        except Exception as e:
+            failed += 1; print(f'[holders] {sym}: {e}', file=sys.stderr)
+            if failed > 8 and not done:
+                raise RuntimeError('shareholding XBRL files could not be read: ' + str(e)[:120])
+    # investor index: everyone except promoters, across all companies parsed so far
+    inv = {}
+    for sym in list(done_x.keys()):
+        hj = read(out, f'holders/{sym}.json') or {}
+        for x in hj.get('holders', []):
+            if x.get('kind', '').startswith('Promoter'):
+                continue
+            key = re.sub(r'[^a-z0-9]', '', x['name'].lower())
+            e = inv.setdefault(key, {'name': x['name'], 'kind': x.get('kind'), 'holdings': []})
+            e['holdings'].append({'sym': sym, 'pct': x['pct'], 'date': hj.get('date')})
+    lst = sorted(inv.values(), key=lambda e: -len(e['holdings']))
+    for e in lst:
+        e['holdings'].sort(key=lambda r: -r['pct'])
+    write(out, 'holders/index.json', {'xbrl': done_x, 'investors': lst[:3000], 'companies': len(done_x)})
+    return {'parsed': done, 'failed': failed, 'pending': max(0, len(todo) - done), 'companies': len(done_x), 'investors': len(lst)}
+
+
 ECO_COUNTRIES = 'IN,US,EU,GB,CN,JP,DE,AU,CA'
 def eco_calendar(h: Http, out: str) -> dict:
     """Economic calendar (central-bank decisions, inflation, GDP, jobs …) — previous week and the next three."""
@@ -1506,6 +1593,7 @@ def run(out: str, jobs: list, h: Http) -> dict:
         step('fii_dii', lambda: fii_dii(h, out))
     if 'holdings' in jobs:
         step('shareholding', lambda: shareholding(h, out))
+        step('holders', lambda: holders(h, out))
     if 'eco' in jobs:
         step('eco_calendar', lambda: eco_calendar(h, out))
     if 'fno' in jobs:
